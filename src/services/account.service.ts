@@ -36,53 +36,26 @@ export class AccountService {
   }
 
   async getById(userId: string, accountId: string): Promise<Account | null> {
-    try {
-      const snap = await this.accountsCol(userId).doc(accountId).get();
-      if (!snap.exists) return null;
-      return { id: snap.id, ...(snap.data() as Omit<Account, "id">) };
-    } catch (error) {
-      logger.error("Error fetching account by id:", error);
-      return null;
-    }
+    if (!accountId || accountId.includes("/")) return null;
+    const snap = await this.db.collection("accounts").doc(accountId).get();
+    const data = snap.data();
+    if (!data || data.userId !== userId || data.status === "archived") return null;
+    return AccountService.mapCanonical(snap);
   }
 
   async listByUser(userId: string): Promise<Account[]> {
-    try {
-      const snap = await this.accountsCol(userId).get();
-      return snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<Account, "id">),
-      }));
-    } catch (error) {
-      logger.error("Error listing accounts for user:", error);
-      return [];
-    }
+    return this.listCanonical(userId);
   }
 
   async getPrimary(userId: string): Promise<Account | null> {
-    try {
-      const snap = await this.accountsCol(userId)
-        .where("isPrimary", "==", true)
-        .limit(1)
-        .get();
-      if (snap.empty) return null;
-      const doc = snap.docs[0];
-      return { id: doc.id, ...(doc.data() as Omit<Account, "id">) };
-    } catch (error) {
-      logger.error("Error fetching primary account:", error);
-      return null;
-    }
+    const accounts = await this.listCanonical(userId);
+    return accounts.find((a) => a.isPrimary) ?? accounts[0] ?? null;
   }
 
   async findByNombre(userId: string, nombre: string): Promise<Account | null> {
-    try {
-      const normalized = nombre.trim().toLowerCase();
-      const all = await this.listByUser(userId);
-      return all.find((a) => a.nombre.trim().toLowerCase() === normalized) ?? null;
-    } catch (error) {
-      logger.error("Error finding account by nombre:", error);
-      return null;
-    }
+    const name = nombre.trim().toLowerCase();
+    const found = (await this.listCanonical(userId)).filter((a) => a.nombre.trim().toLowerCase() === name);
+    return found.length === 1 ? found[0] : null;
   }
 
   // Crea una cuenta. Si `isPrimary` es true y ya existe otra primary, el
@@ -143,39 +116,28 @@ export class AccountService {
     }
   }
 
-  // Resolución de cuenta activa: usa la colección CANÓNICA top-level
-  // `accounts` (dueña: backend/web app), NO el modelo paralelo del bot
-  // (`users/{uid}/accounts`). Así `expense.accountId` referencia la
-  // cuenta que el web app sí resuelve. Orden: default (isDefault) →
-  // primera cuenta del usuario. Mapea name→nombre, currency→moneda,
-  // isDefault→isPrimary. El bot ya NO crea cuentas ni mantiene saldo.
+  // La sesión de WhatsApp, el menú y el débito comparten la colección de la web.
   async resolveActiveAccount(userId: string): Promise<Account> {
-    const col = this.db.collection("accounts");
-    let snap = await col
-      .where("userId", "==", userId)
-      .where("isDefault", "==", true)
-      .limit(1)
-      .get();
-    if (snap.empty) {
-      snap = await col.where("userId", "==", userId).limit(1).get();
-    }
-    if (snap.empty) {
-      throw new NoCanonicalAccountError(userId);
-    }
-    return AccountService.mapCanonical(snap.docs[0]);
+    const account = await this.getSessionAccount(userId) ?? await this.getPrimary(userId);
+    if (!account) throw new NoCanonicalAccountError(userId);
+    return account;
   }
 
   // Mapea un doc de la colección canónica `accounts` (campos del web app:
   // name/currency/isDefault/bankBalance/cashBalance) al modelo `Account`.
   private static mapCanonical(
-    doc: FirebaseFirestore.QueryDocumentSnapshot
+    doc: FirebaseFirestore.DocumentSnapshot
   ): Account {
     const d = doc.data() as Record<string, unknown>;
     return {
       id: doc.id,
       nombre: (d.name as string) ?? "Cuenta",
+      ...((d.type === "bank" || d.type === "card") && (d.cardType === "debit" || d.cardType === "credit") ?
+        { cardType: d.cardType } : {}),
       isPrimary: (d.isDefault as boolean) ?? false,
       moneda: (d.currency as string) ?? DEFAULT_MONEDA,
+      bankBalance: Number(d.bankBalance ?? 0),
+      cashBalance: Number(d.cashBalance ?? 0),
       saldo:
         ((d.bankBalance as number) ?? 0) + ((d.cashBalance as number) ?? 0),
       saldoInicial: 0,
@@ -221,7 +183,7 @@ export class AccountService {
         .collection("accounts")
         .where("userId", "==", userId)
         .get();
-      return snap.docs.map((doc) => AccountService.mapCanonical(doc));
+      return snap.docs.filter((doc) => doc.data().status !== "archived").map((doc) => AccountService.mapCanonical(doc));
     } catch (error) {
       logger.error("Error listing canonical accounts:", error);
       return [];

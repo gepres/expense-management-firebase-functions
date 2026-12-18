@@ -39,13 +39,15 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-      # firebase-tools@15 exige JDK >= 21 para el emulador de Firestore.
+      # Las versiones recientes de firebase-tools exigen JDK >= 25 para los
+      # emuladores. Se fija la misma versión que se usa para desplegar, para
+      # que un release nuevo no rompa el CI sin cambios en el código.
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
       - run: npm ci
-      - run: npm i -g firebase-tools
+      - run: npm i -g firebase-tools@15.39.0
       # Secrets dummy: el smoke no llama LLM (regex/commands) y los envíos
       # Twilio fallan en silencio. El SID debe empezar con "AC" o el
       # constructor de TwilioService lanza.

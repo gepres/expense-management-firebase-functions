@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
+import { errorLogFields } from "../utils/retry";
 import { ExpenseData } from "../types";
+import { methodStillAvailable } from "./payment-catalog";
 
 export class ExpenseService {
   private db: FirebaseFirestore.Firestore;
@@ -28,7 +31,7 @@ export class ExpenseService {
   // Escribe el expense, su movement de gasto y actualiza accounts.saldo en
   // una sola transacción Firestore. Requiere accountId (ROADMAP § F.1).
   async saveExpense(
-    expenseData: ExpenseData
+    expenseData: ExpenseData, methodName?: string, cardType?: "credit" | "debit"
   ): Promise<{
     success: boolean;
     expenseId?: string;
@@ -44,7 +47,9 @@ export class ExpenseService {
     try {
       const fechaTs = Timestamp.fromDate(this.parseFecha(expenseData.fecha));
       const now = Timestamp.now();
-      const expenseRef = this.db.collection("expenses").doc();
+      const expenses = this.db.collection("expenses");
+      const expenseRef = expenseData.messageSid ?
+        expenses.doc("wa_" + createHash("sha256").update(expenseData.messageSid).digest("hex")) : expenses.doc();
 
       const expenseDoc: Record<string, unknown> = {
         userId: expenseData.userId,
@@ -82,6 +87,7 @@ export class ExpenseService {
         ["paymentMethodSource", expenseData.paymentMethodSource],
         ["needsClassification", expenseData.needsClassification],
         ["needsReview", expenseData.needsReview],
+        ["amountFlagged", expenseData.amountFlagged],
         ["messageSid", expenseData.messageSid],
       ];
       for (const [key, value] of optional) {
@@ -91,13 +97,21 @@ export class ExpenseService {
       // Saldo/ledger desacoplados: el bot ya NO mantiene saldo ni
       // `movements` (los maneja el web app/backend con su propio modelo).
       // Solo persiste el gasto contra la cuenta canónica.
-      await expenseRef.set(expenseDoc);
+      await this.db.runTransaction(async (tx) => {
+        const account = (await tx.get(this.db.collection("accounts").doc(expenseData.accountId!))).data();
+        if (!account || account.userId !== expenseData.userId || account.status !== "active" ||
+          account.currency !== expenseData.moneda || (account.cardType ?? undefined) !== cardType ||
+          !await methodStillAvailable(tx, this.db, expenseData.userId, expenseData.metodoPago, methodName)) {
+          throw new Error("La cuenta o el método de pago cambió");
+        }
+        tx.create(expenseRef, expenseDoc);
+      });
 
-      logger.info(`✅ Expense saved ${expenseRef.id}`, expenseDoc);
+      logger.info(`Expense saved ${expenseRef.id}`);
 
       return { success: true, expenseId: expenseRef.id };
     } catch (error) {
-      logger.error("Error saving expense to Firestore:", error);
+      logger.error("Error saving expense to Firestore", errorLogFields(error));
       return {
         success: false,
         error:
@@ -140,7 +154,7 @@ export class ExpenseService {
         };
       });
     } catch (error) {
-      logger.error("Error fetching expenses from Firestore:", error);
+      logger.error("Error fetching expenses from Firestore", errorLogFields(error));
       return [];
     }
   }
@@ -161,7 +175,7 @@ export class ExpenseService {
         .map((d) => Number(d.data().monto))
         .filter((n) => Number.isFinite(n) && n > 0);
     } catch (error) {
-      logger.error("Error fetching recent amounts:", error);
+      logger.error("Error fetching recent amounts", errorLogFields(error));
       return [];
     }
   }
@@ -179,7 +193,7 @@ export class ExpenseService {
       if (snap.empty) return null;
       return { id: snap.docs[0].id };
     } catch (error) {
-      logger.error("Error checking messageSid idempotency:", error);
+      logger.error("Error checking messageSid idempotency", errorLogFields(error));
       return null;
     }
   }
@@ -224,7 +238,7 @@ export class ExpenseService {
           amountFlagged: d.amountFlagged,
         }));
     } catch (error) {
-      logger.error("Error fetching pending expenses:", error);
+      logger.error("Error fetching pending expenses", errorLogFields(error));
       return [];
     }
   }
@@ -238,7 +252,7 @@ export class ExpenseService {
       const d = doc.data() as FirebaseFirestore.DocumentData;
       return { id: doc.id, userId: d.userId, descripcion: d.descripcion };
     } catch (error) {
-      logger.error("Error fetching expense by id:", error);
+      logger.error("Error fetching expense by id", errorLogFields(error));
       return null;
     }
   }
@@ -270,7 +284,7 @@ export class ExpenseService {
         categoria: data.categoria,
       };
     } catch (error) {
-      logger.error("Error fetching last expense:", error);
+      logger.error("Error fetching last expense", errorLogFields(error));
       return null;
     }
   }
@@ -280,7 +294,7 @@ export class ExpenseService {
       await this.db.collection("expenses").doc(expenseId).delete();
       return true;
     } catch (error) {
-      logger.error("Error deleting expense:", error);
+      logger.error("Error deleting expense", errorLogFields(error));
       return false;
     }
   }
@@ -293,7 +307,7 @@ export class ExpenseService {
       });
       return true;
     } catch (error) {
-      logger.error("Error updating expense amount:", error);
+      logger.error("Error updating expense amount", errorLogFields(error));
       return false;
     }
   }
@@ -313,7 +327,7 @@ export class ExpenseService {
       });
       return true;
     } catch (error) {
-      logger.error("Error updating expense classification:", error);
+      logger.error("Error updating expense classification", errorLogFields(error));
       return false;
     }
   }
@@ -355,7 +369,7 @@ export class ExpenseService {
         count: snapshot.size,
       };
     } catch (error) {
-      logger.error("Error calculating expense summary:", error);
+      logger.error("Error calculating expense summary", errorLogFields(error));
       return {
         total: 0,
         byCategory: {},
@@ -393,7 +407,7 @@ export class ExpenseService {
       });
       return { total, byCategory, count: snapshot.size };
     } catch (error) {
-      logger.error("Error summarizing expenses by range:", error);
+      logger.error("Error summarizing expenses by range", errorLogFields(error));
       return { total: 0, byCategory: {}, count: 0 };
     }
   }
@@ -435,7 +449,7 @@ export class ExpenseService {
         };
       });
     } catch (error) {
-      logger.error("Error fetching expenses by range:", error);
+      logger.error("Error fetching expenses by range", errorLogFields(error));
       return [];
     }
   }
@@ -479,7 +493,7 @@ export class ExpenseService {
         };
       });
     } catch (error) {
-      logger.error("Error fetching expenses for export:", error);
+      logger.error("Error fetching expenses for export", errorLogFields(error));
       return [];
     }
   }

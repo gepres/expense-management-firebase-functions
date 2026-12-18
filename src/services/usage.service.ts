@@ -1,3 +1,4 @@
+import { priceUsage, runModel, routingDoc, type RouteKey, UsageMeasure } from "@gastos/expense-ai";
 import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 
@@ -20,13 +21,8 @@ export interface UsageContext {
   feature: string;
 }
 
-export interface RecordUsageParams extends UsageContext {
-  provider: UsageProvider;
-  model: string;
-  inputTokens?: number;
-  outputTokens?: number;
-  units?: number;
-  unitType?: "image" | "audio_seconds";
+export interface RecordUsageParams extends UsageContext, UsageMeasure {
+  routing?: import("@gastos/expense-ai").RouteInfo;
   status?: "ok" | "error";
   meta?: Record<string, unknown>;
 }
@@ -36,48 +32,42 @@ function monthKey(d: Date = new Date()): string {
   return `${d.getUTCFullYear()}-${m}`;
 }
 
-function pricing() {
-  return {
-    anthropicInputPer1M: Number(
-      process.env.AI_PRICE_ANTHROPIC_INPUT_PER_1M ?? 3
-    ),
-    anthropicOutputPer1M: Number(
-      process.env.AI_PRICE_ANTHROPIC_OUTPUT_PER_1M ?? 15
-    ),
-    openaiImageUsd: Number(process.env.AI_PRICE_OPENAI_IMAGE_USD ?? 0.04),
-    whisperPerMinUsd: Number(process.env.AI_PRICE_WHISPER_PER_MIN_USD ?? 0.006),
-  };
+export function estimateCostUsd(p: RecordUsageParams): number {
+  return priceUsage(p, process.env).cost;
 }
 
-function estimateCostUsd(p: RecordUsageParams): number {
-  const pr = pricing();
-  if (p.provider === "anthropic") {
-    const inUsd = ((p.inputTokens ?? 0) / 1000000) * pr.anthropicInputPer1M;
-    const outUsd = ((p.outputTokens ?? 0) / 1000000) * pr.anthropicOutputPer1M;
-    return Number((inUsd + outUsd).toFixed(6));
-  }
-  if (p.provider === "openai") {
-    if (p.unitType === "image") {
-      return Number(((p.units ?? 1) * pr.openaiImageUsd).toFixed(6));
+export async function run<T>(key:RouteKey, request:(model:string)=>Promise<T>) {
+  return runModel(key, async ()=>{
+    try {
+      return (await getFirestore().doc(routingDoc).get()).data();
+    } catch {
+      logger.warn("Configuración IA no disponible. Usando catálogo predeterminado."); return undefined;
     }
-    if (p.unitType === "audio_seconds") {
-      return Number((((p.units ?? 0) / 60) * pr.whisperPerMinUsd).toFixed(6));
-    }
-  }
-  return 0;
+  }, request);
 }
-
 export async function recordUsage(p: RecordUsageParams): Promise<void> {
   try {
     const db = getFirestore();
     const now = Timestamp.now();
-    const mes = monthKey();
+    const mes = monthKey(now.toDate());
     const totalTokens = (p.inputTokens ?? 0) + (p.outputTokens ?? 0);
-    const estimatedCostUsd = estimateCostUsd(p);
+    const { cost: estimatedCostUsd, basis } = priceUsage(p, process.env);
+    const nonQuotaTokens =
+      p.provider === "openai" ? totalTokens : (p.cachedTokens ?? 0) + (p.cacheWriteTokens ?? 0);
+    const scope = p.scope === "user" && p.userId ? "user" : "app";
 
     const event = {
       userId: p.userId ?? null,
-      scope: p.scope,
+      scope,
+      priceVersion: 2,
+      routing: p.routing ?? null,
+      priceBasis: basis,
+      cachedTokens: p.cachedTokens ?? 0,
+      cacheWriteTokens: p.cacheWriteTokens ?? 0,
+      cacheWriteHourTokens: p.cacheWriteHourTokens ?? 0,
+      audioInputTokens: p.audioInputTokens ?? null,
+      imageInputTokens: p.imageInputTokens ?? null,
+      estimatedUnits: p.estimatedUnits ?? false,
       feature: p.feature,
       provider: p.provider,
       model: p.model,
@@ -98,12 +88,21 @@ export async function recordUsage(p: RecordUsageParams): Promise<void> {
     const rollup = {
       mes,
       totalTokens: inc(totalTokens),
+      nonQuotaTokens: inc(nonQuotaTokens),
+      unpricedCalls: inc(basis === "unknown" ? 1 : 0),
+      approximateCalls: inc(basis === "estimated_seconds" || basis === "image" ? 1 : 0),
+      byModel: { [p.model]: { tokens: inc(totalTokens), costUsd: inc(estimatedCostUsd), calls: inc(1) } },
       inputTokens: inc(p.inputTokens ?? 0),
       outputTokens: inc(p.outputTokens ?? 0),
       estimatedCostUsd: inc(estimatedCostUsd),
       calls: inc(1),
       byFeature: {
         [p.feature]: {
+          ...(p.routing ? {
+            latencyMs: inc(p.routing.latencyMs),
+            timedCalls: inc(1),
+            backupCalls: inc(p.routing.backupUsed ? 1 : 0),
+          } : {}),
           tokens: inc(totalTokens),
           calls: inc(1),
           costUsd: inc(estimatedCostUsd),
@@ -119,28 +118,21 @@ export async function recordUsage(p: RecordUsageParams): Promise<void> {
       updatedAt: now,
     };
 
-    await db.collection("aiUsageEvents").add(event);
-
-    if (p.scope === "user" && p.userId) {
-      // Top-level (NO subcolección de users): evita que la regla recursiva
-      // users/{uid}/{document=**} dé write al dueño (manipular su cuota).
-      await db
-        .collection("aiUsageMonthly")
-        .doc(`${p.userId}_${mes}`)
-        .set(
-          { userId: p.userId, scope: "user", ...rollup },
-          { merge: true }
-        );
+    // En el mes de transición, separar las nuevas llamadas de la serie histórica.
+    const monthly = mes === "2026-12" ? { ...rollup, usageV2: rollup } : rollup;
+    const batch = db.batch();
+    batch.create(db.collection("aiUsageEvents").doc(), event);
+    if (scope === "user" && p.userId) {
+      batch.set(
+        db.collection("aiUsageMonthly").doc(p.userId + "_" + mes),
+        { userId: p.userId, scope, ...monthly },
+        { merge: true },
+      );
     } else {
-      await db
-        .collection("aiUsageAppMonthly")
-        .doc(mes)
-        .set(rollup, { merge: true });
+      batch.set(db.collection("aiUsageAppMonthly").doc(mes), monthly, { merge: true });
     }
+    await batch.commit();
   } catch (err) {
-    logger.error(
-      "No se pudo registrar el consumo IA (ignorado, best-effort)",
-      err
-    );
+    logger.error("No se pudo registrar el consumo IA (ignorado, best-effort)", err);
   }
 }

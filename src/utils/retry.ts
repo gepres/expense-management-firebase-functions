@@ -139,3 +139,14 @@ export async function withRetry<T>(
   }
   throw lastErr;
 }
+
+// Los errores de SDK pueden incluir cabeceras, cuerpo de la solicitud y mensajes del usuario.
+export function errorLogFields(error: unknown) {
+  const status = (error as { status?: unknown } | null)?.status;
+  return {
+    transient: isTransientError(error),
+    lowBalance: isLowBalanceError(error),
+    ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status < 600 ?
+      { status } : {}),
+  };
+}

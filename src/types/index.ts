@@ -1,6 +1,12 @@
 import { Timestamp } from "firebase-admin/firestore";
 
 export interface WhatsAppQueueDocument {
+  provider?: "meta" | "twilio";
+  linkHash?: string;
+  inboundMs?: number;
+  farewellUntilMs?: number;
+  guestTopic?: "welcome" | "connect" | "pro";
+  metaUserId?: string;
   phoneNumber: string;
   message: string;
   webhookBody: TwilioWebhookBody;
@@ -18,6 +24,7 @@ export interface TwilioWebhookBody {
   Body: string;
   NumMedia?: string;
   MediaUrl0?: string;
+  MetaMediaId?: string;
   MediaContentType0?: string;
   ProfileName?: string;
   WaId?: string;
@@ -51,6 +58,7 @@ export interface ExpenseAuditFields {
 }
 
 export interface ExpenseData extends ExpenseAuditFields {
+  horaDictada?: string;
   monto: number;
   categoria: string;
   descripcion: string;
@@ -92,6 +100,7 @@ export interface ReceiptExtractionResult {
 }
 
 export interface UserData {
+  whatsappExpenseMethod?: string;
   id: string;
   name?: string;
   email?: string;
@@ -178,6 +187,9 @@ export interface PendingAction {
 export type AccountTipo = "personal" | "negocio" | "compartida";
 
 export interface Account {
+  cardType?: "debit" | "credit";
+  bankBalance?: number;
+  cashBalance?: number;
   id: string;
   nombre: string;
   isPrimary: boolean;

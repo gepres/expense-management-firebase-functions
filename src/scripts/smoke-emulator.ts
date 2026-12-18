@@ -82,6 +82,8 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
     userId: UID_OK,
     name: "Principal",
     isDefault: true,
+    // `saveExpense` revalida la cuenta en la transacción y exige status active.
+    status: "active",
     currency: "PEN",
     bankBalance: 800,
     cashBalance: 200,
@@ -101,6 +103,13 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
         },
       ],
     });
+  // Sin métodos de pago el bot no guarda el gasto (catálogo por usuario,
+  // `catalogPayment`). Se siembra «Efectivo» con id `efectivo`, que es la
+  // preferencia por defecto, para que «50 almuerzo» se guarde directo.
+  await db
+    .collection("users").doc(UID_OK)
+    .collection("paymentMethods").doc("efectivo")
+    .set({ nombre: "Efectivo", userId: UID_OK });
   // learning_log sembrado → onboarding suprimido para UID_OK (así cada
   // mensaje ejecuta su handler real, no la bienvenida).
   await db

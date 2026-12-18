@@ -1,3 +1,5 @@
+import { movementHelp } from "../utils/gastos-input";
+
 // Fuente ÚNICA de la ayuda/onboarding del bot. Al agregar un flujo nuevo:
 // añade (o edita) una entrada en HELP_TOPICS y aparece automáticamente en el
 // menú (`ayuda`) y como tema detallado (`ayuda <clave>`). No duplicar textos
@@ -11,6 +13,8 @@ export type HelpTopicKey =
   | "consultas"
   | "cuentas"
   | "saldo"
+  | "movimientos"
+  | "mejoras"
   | "pendientes"
   | "historial";
 
@@ -41,17 +45,17 @@ export const HELP_TOPICS: Record<HelpTopicKey, HelpTopic> = {
       "• \"50 almuerzo\"\n" +
       "• \"25.50 taxi con yape\"\n" +
       "• \"Gasté 100 en supermercado\"\n" +
-      "• Con fecha: \"ayer 30 mercado\", " +
+      "• Con fecha y hora: \"gasté en comida 35.90 el 03-11-26 a las 8:14pm\", " +
       "\"el 12 de mayo 80 cena\"\n\n" +
       "📷 *Foto*\n" +
       "Envía la imagen de:\n" +
       "• Boleta / factura / recibo\n" +
       "• Captura de Yape o Plin\n" +
       "• Comprobante de transferencia\n" +
-      "Leo el monto, comercio, fecha y método.\n\n" +
+      "Agrega un comentario como «taxi con Yape» o «abono al bolsillo». Revisa el importe antes de confirmar.\n\n" +
       "🎤 *Audio*\n" +
       "Manda una nota de voz: \"Gasté 25 soles en " +
-      "almuerzo\". La transcribo y la registro.\n\n" +
+      "almuerzo\". Te muestro lo que entendí antes de guardar.\n\n" +
       "Detecto solo: categoría, método de pago, moneda y " +
       "fecha. Si algo queda dudoso lo marco y te aviso " +
       "(escribe *ayuda pendientes*).\n\n" +
@@ -94,26 +98,31 @@ export const HELP_TOPICS: Record<HelpTopicKey, HelpTopic> = {
       "• *usar cuenta <nombre>* — cambiarla durante esta " +
       "conversación\n   Ej: \"usar cuenta negocio\"\n" +
       "• *cuenta principal* — volver a la principal\n\n" +
-      "Tip: \"usar cuenta\" dura un rato y luego vuelve sola " +
+      "Tip: \"usar cuenta\" dura 30 minutos y luego vuelve sola " +
       "a la principal.",
   },
   saldo: {
-    menuLabel: "🧮 Saldo",
-    menuHint: "consulta cuánto tienes",
-    aliases: [
-      "saldo", "saldos", "dinero", "billetera", "wallet",
-      "ingreso", "ingresos", "transferir", "transferencia",
-      "movimiento", "movimientos",
-    ],
-    body:
-      "🧮 *Saldo*\n\n" +
-      "• *saldo* — saldo de tu cuenta activa\n" +
-      "• *saldos* — saldo de todas tus cuentas\n\n" +
-      "Los *ingresos*, las *transferencias* y el detalle de " +
-      "*movimientos* se gestionan desde la app (sección " +
-      "Cuentas).\n\n" +
-      "Por WhatsApp registro tus *gastos* y te muestro el " +
-      "saldo y tus *consultas* (escribe *ayuda consultas*).",
+    menuLabel: "💳 Banco y bolsillo",
+    menuHint: "consultar y elegir cómo pagas",
+    aliases: ["saldo", "saldos", "dinero", "billetera", "wallet", "bolsillo", "pago"],
+    body: "*saldo* muestra banco y bolsillo. *saldos* muestra todas las cuentas.\n\n" +
+      "Con *pago habitual efectivo* los gastos sin método salen del bolsillo. " +
+      "Consulta tus opciones con *configurar pago*. Puedes escribir *pago habitual tarjeta de débito*.\n" +
+      "Si escribes *tarjeta*, usaré el tipo de tu cuenta. Si hay más de una opción, te preguntaré cuál usaste.\n" +
+      "El método que indiques en cada gasto tiene prioridad. Ejemplo: *15 taxi con yape*.",
+  },
+  movimientos: {
+    menuLabel: "↔️ Retiros y abonos",
+    menuHint: "mover o sumar dinero",
+    aliases: ["ingreso", "ingresos", "transferir", "transferencia", "movimiento", "movimientos", "abono", "retiro"],
+    body: movementHelp + "\nPara transferir entre cuentas o revisar movimientos, abre Cuentas en la app.",
+  },
+  mejoras: {
+    menuLabel: "💬 Sugerencias",
+    menuHint: "proponer una mejora",
+    aliases: ["mejora", "reportar", "sugerencia"],
+    body: "Escribe *mejora* y tu idea en el mismo mensaje. Ejemplo: *mejora agregar filtros por tienda*. " +
+      "Revisa el texto y confirma para compartirlo con el equipo de Gastos. Omite datos privados y claves.",
   },
   pendientes: {
     menuLabel: "🗂️ Pendientes",
@@ -193,10 +202,10 @@ export function buildHelpMenu(): string {
       `   → escribe *ayuda ${k}*`
   );
   return (
-    "🤖 *Soy tu asistente de gastos*\n\n" +
+    "*Gepres Design · Gastos*\n\n" +
     "Esto puedo hacer 👇\n\n" +
     lines.join("\n") +
-    "\n📊 *Resumen* — total por categoría\n" +
+    "\n📊 *Resumen* — histórico por categoría\n" +
     "   → escribe *resumen*\n\n" +
     "💡 Lo más rápido: escribe el monto y qué fue.\n" +
     "Ej: *\"50 almuerzo\"* o *\"25.50 taxi con yape\"*"
@@ -226,24 +235,12 @@ export function buildOnboarding(
   name?: string,
   firstContact = false
 ): string {
-  const hi = name ? `¡Hola ${name}!` : "¡Hola!";
-  const linked = firstContact ?
-    " Tu número quedó vinculado ✅" :
-    "";
-  return (
-    `👋 ${hi} Soy tu *asistente de gastos* por ` +
-    `WhatsApp.${linked}\n\n` +
-    "Registrar un gasto es así de simple:\n" +
-    "📝 Escribe *\"50 almuerzo\"*\n" +
-    "📷 O envíame la *foto* de una boleta / Yape\n" +
-    "🎤 O una *nota de voz*\n\n" +
-    "Yo detecto solo la categoría, el método de pago, la " +
-    "moneda y la fecha.\n\n" +
-    "También puedo: ver tu *saldo*, registrar *ingresos*, " +
-    "*transferir* entre cuentas, darte un *resumen* y " +
-    "aprender de tus correcciones.\n\n" +
-    "📖 Escribe *ayuda* para ver todo lo que puedo hacer " +
-    "(o *ayuda gastos*, *ayuda saldo*, …).\n\n" +
-    "¡Empieza cuando quieras! 💸"
-  );
+  const hi = name?.trim().split(/\s+/)[0];
+  return (hi ? "¡Hola, " + hi + "! " : "¡Hola! ") +
+    "Soy el asistente de *Gepres Design*. 👋\n\n" +
+    (firstContact ?
+      "✅ ¡Listo! Tu WhatsApp quedó vinculado a *Gastos*. Ya puedes registrar tu primer gasto.\n\n" :
+      "Estás en *Gastos*.\n") +
+    "Escribe *25.50 taxi con yape*, envía una foto con un comentario o graba una nota de voz.\n\n" +
+    "Usa *saldo* para ver tu banco y bolsillo, *ayuda* para más opciones o *mejora* para enviarnos una idea.";
 }
