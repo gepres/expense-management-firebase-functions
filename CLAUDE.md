@@ -2,6 +2,8 @@
 
 Este archivo orienta a futuras sesiones de Claude Code dentro de **gastos-firebase-functions**. Leerlo antes de tocar código o documentación.
 
+> **Despliegues y tablero:** las reglas para agentes están en [`AGENTS.md`](./AGENTS.md). Nada se despliega sin un commit pusheado y cada despliegue referencia su SHA.
+
 ## 1. ¿Qué es este proyecto?
 
 Asistente de gastos por WhatsApp. `twilioWebhook` (HTTPS, valida `X-Twilio-Signature`) recibe el mensaje y lo encola en `whatsapp_queue`; `processWhatsAppQueue` (`onDocumentCreated`) lo procesa (texto, imagen o audio), infiere categoría/método/moneda/cuenta y guarda el gasto en `expenses`. Responde por WhatsApp vía Twilio. El "Phase 1" externo ya está absorbido en este repo.
