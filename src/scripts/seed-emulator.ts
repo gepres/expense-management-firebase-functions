@@ -92,9 +92,10 @@ async function main(): Promise<void> {
     ],
   });
 
-  await userRef.collection("payment_methods").doc("yape").set({
-    nombre: "Yape",
-  });
+  for (const [id, nombre] of Object.entries({
+    efectivo: "Efectivo", yape: "Yape", plin: "Plin", transferencia: "Transferencia",
+    tarjeta_credito: "Tarjeta de Crédito", tarjeta_debito: "Tarjeta de Débito",
+  })) await userRef.collection("paymentMethods").doc(id).set({ nombre });
 
   console.log(
     `Seed OK en emulador (${process.env.FIRESTORE_EMULATOR_HOST}): ` +

@@ -9,9 +9,10 @@ import { setGlobalOptions } from "firebase-functions/v2";
 import { defineSecret } from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
 import * as admin from "firebase-admin";
-import { Timestamp } from "firebase-admin/firestore";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import {
   WhatsAppQueueDocument,
+  ExpenseData,
   UserData,
   TwilioWebhookBody,
   Account,
@@ -19,9 +20,13 @@ import {
   BotCommand,
   QueryCommand,
   EditCommand,
-  PendingAction,
 } from "./types";
 import { AnthropicService } from "./services/anthropic.service";
+import { downloadMetaMedia, sendMetaMessage } from "./services/meta.service";
+import { sendFarewell } from "./services/farewell";
+import { guestTopicFor, sendGuestReply } from "./services/guest-welcome";
+import { confirmMetaLink, enqueueMetaItem, verifiedMetaUser } from "./services/meta-link.service";
+import { metaChallenge, metaQueueItems, validMetaSignature } from "./utils/meta-webhook";
 import { TwilioService } from "./services/twilio.service";
 import { ExpenseService } from "./services/expense.service";
 import { UserService } from "./services/user.service";
@@ -36,7 +41,11 @@ import {
 } from "./services/inference.service";
 import { LearningLogService } from "./services/learning-log.service";
 import { OnboardingService } from "./services/onboarding.service";
-import { PendingActionService } from "./services/pending-action.service";
+import { ChatActionService } from "./services/chat-action.service";
+import { handleGastosCommand, invalidAmount, paymentPreference, proposeMovement } from "./services/gastos-chat";
+import { Reply, menuChoices } from "./utils/bot-buttons";
+import { catalogPayment, methodList, unavailable } from "./services/payment-catalog";
+import { localStamp, mergeReceipt, movementIntent, normalize, readInput, readWhen } from "./utils/gastos-input";
 import { TranscriptionService } from "./services/transcription.service";
 import { triggerBalanceProjection } from "./services/balance-projector.service";
 import {
@@ -52,7 +61,7 @@ import {
   buildQueueDocFromTwilio,
 } from "./utils/twilio-webhook";
 import { toCsv } from "./utils/csv";
-import { isTransientError, isLowBalanceError } from "./utils/retry";
+import { errorLogFields, isTransientError, isLowBalanceError } from "./utils/retry";
 
 admin.initializeApp();
 
@@ -74,6 +83,19 @@ setGlobalOptions({
 // Secrets v2 (reemplazan functions.config()). Al bindearlos a la función,
 // sus valores quedan expuestos como process.env.<NAME> en runtime, que es
 // lo que leen los services.
+const provider = process.env.WHATSAPP_PROVIDER ?? "twilio";
+const metaEnabled = provider === "meta" || provider === "both";
+const twilioEnabled = provider === "twilio" || provider === "both";
+
+// Las entradas anteriores a Cloud API son de Twilio y no tienen provider.
+function acceptsQueueItem(item: WhatsAppQueueDocument): boolean {
+  const channel = item.provider ?? "twilio";
+  return (channel === "meta" && metaEnabled) || (channel === "twilio" && twilioEnabled);
+}
+
+const META_VERIFY_TOKEN = defineSecret("META_VERIFY_TOKEN");
+const META_APP_SECRET = defineSecret("META_APP_SECRET");
+const META_ACCESS_TOKEN = defineSecret("META_ACCESS_TOKEN");
 const TWILIO_ACCOUNT_SID = defineSecret("TWILIO_ACCOUNT_SID");
 const TWILIO_AUTH_TOKEN = defineSecret("TWILIO_AUTH_TOKEN");
 const TWILIO_WHATSAPP_NUMBER = defineSecret("TWILIO_WHATSAPP_NUMBER");
@@ -84,6 +106,17 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 // está seteado, el helper hace no-op silencioso y el cron de GitHub Actions
 // (cada 5 min) sigue cubriendo. Ver `services/balance-projector.service.ts`.
 const CRON_SECRET = defineSecret("CRON_SECRET");
+const channelSecrets = [
+  ...(metaEnabled ? [META_ACCESS_TOKEN] : []),
+  ...(twilioEnabled ? [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_NUMBER] : []),
+];
+
+
+async function downloadAttachment(body: TwilioWebhookBody) {
+  if (body.MetaMediaId) return downloadMetaMedia(body.MetaMediaId);
+  if (body.MediaUrl0) return MediaDownloader.downloadTwilioMedia(body.MediaUrl0);
+  return null;
+}
 
 /**
  * Main Cloud Function - Processes WhatsApp messages from queue
@@ -93,9 +126,7 @@ export const processWhatsAppQueue = onDocumentCreated(
   {
     document: "whatsapp_queue/{queueId}",
     secrets: [
-      TWILIO_ACCOUNT_SID,
-      TWILIO_AUTH_TOKEN,
-      TWILIO_WHATSAPP_NUMBER,
+      ...channelSecrets,
       ANTHROPIC_API_KEY,
       OPENAI_API_KEY,
       CRON_SECRET,
@@ -125,35 +156,72 @@ async function handleQueueDoc(
   snap: FirebaseFirestore.DocumentSnapshot,
   queueId: string
 ): Promise<void> {
-  const data = snap.data() as WhatsAppQueueDocument | undefined;
-  if (!data) {
-    logger.warn(`handleQueueDoc: doc ${queueId} sin data`);
-    return;
-  }
+  // El trigger se puede entregar dos veces o coincidir con el recuperador.
+  const data = await admin.firestore().runTransaction(async (tx) => {
+    const fresh = await tx.get(snap.ref);
+    const item = fresh.data() as WhatsAppQueueDocument | undefined;
+    if (item?.status !== "pending" || !acceptsQueueItem(item)) return;
+    tx.update(snap.ref, { status: "processing", processedAt: Timestamp.now() });
+    return item;
+  });
+  if (!data) return;
+
+  const phoneNumber = MessageParser.normalizePhoneNumber(data.phoneNumber);
+  const reply: Reply = data.provider === "meta" ?
+    (text, choices) => sendMetaMessage(phoneNumber, text, choices) :
+    (text) => new TwilioService().sendMessage(phoneNumber, text);
 
   logger.info(`📨 Processing queue item: ${queueId}`, {
-    from: data.phoneNumber,
-    hasMedia: !!data.webhookBody.MediaUrl0,
+    provider: data.provider ?? "twilio",
+    hasMedia: MessageParser.hasMedia(data.webhookBody),
   });
 
   try {
-    await snap.ref.update({
-      status: "processing",
-      processedAt: Timestamp.now(),
-    });
-
-    const phoneNumber = MessageParser.normalizePhoneNumber(data.phoneNumber);
     const message = MessageParser.sanitizeInput(data.message || "");
 
+    // La respuesta pública se aísla de cuentas, historial, adjuntos, IA y movimientos.
+    if (data.provider === "meta" && data.guestTopic) {
+      const result = await sendGuestReply(data, async () =>
+        (await admin.firestore().collection("whatsapp_meta_links").doc(phoneNumber).get()).exists, reply);
+      if (result === "rejected") throw new Error("Meta no aceptó la respuesta de bienvenida");
+      await snap.ref.update({ status: "completed", guestStatus: result, phoneNumber: FieldValue.delete() });
+      return;
+    }
+
+    // Evento interno creado únicamente durante la baja desde una sesión autenticada.
+    if (data.provider === "meta" && data.farewellUntilMs !== undefined) {
+      const result = await sendFarewell(data, async () =>
+        (await admin.firestore().collection("whatsapp_meta_links").doc(phoneNumber).get()).exists,
+      (text) => sendMetaMessage(phoneNumber, text));
+      if (result === "rejected") throw new Error("Meta no aceptó la despedida");
+      await snap.ref.update({ status: "completed", farewellStatus: result });
+      return;
+    }
+
     // Validate user registration
-    const userService = new UserService();
-    const user = await userService.findByWhatsAppPhone(phoneNumber);
+    if (data.provider === "meta" && data.linkHash) {
+      const linked = await confirmMetaLink(admin.firestore(), phoneNumber, data.linkHash, data.inboundMs);
+      if (linked) {
+        await new OnboardingService().tryClaimFirstContact(data.metaUserId!);
+        await reply(buildOnboarding(undefined, true), menuChoices);
+      } else {
+        await reply("No pude confirmar el vínculo. Comprueba tu número y genera otro código en Gastos.");
+      }
+      await snap.ref.update({ status: "completed" });
+      return;
+    }
+    const user = data.provider === "meta" ?
+      await verifiedMetaUser(admin.firestore(), phoneNumber, data.metaUserId) :
+      await new UserService().findByWhatsAppPhone(phoneNumber);
+    if (!user && data.provider === "meta") {
+      // El número se desvinculó o cambió de dueño mientras estaba en la cola.
+      await snap.ref.update({ status: "completed" });
+      return;
+    }
 
     if (!user) {
-      logger.warn(`User not registered: ${phoneNumber}`);
-      const twilioService = new TwilioService();
-      await twilioService.sendMessage(
-        phoneNumber,
+      logger.warn("User not registered");
+      await reply(
         "❌ No estás registrado en la plataforma.\n\n" +
         "Por favor vincula tu número de WhatsApp desde tu perfil en la aplicación."
       );
@@ -161,35 +229,31 @@ async function handleQueueDoc(
       return;
     }
 
-    logger.info(`✅ User found: ${user.id}`);
+    logger.info("User found");
 
-    // Onboarding automático en el primer contacto tras vincular WhatsApp.
-    // Idempotente (no se repite en reintentos de Twilio). Guard: si el
-    // usuario ya tiene historial de aprendizaje es alguien previo a esta
-    // feature → no lo saludamos (evita spam tras el deploy).
-    const onboardingService = new OnboardingService();
-    const claimedFirstContact =
-      await onboardingService.tryClaimFirstContact(user.id);
-    if (claimedFirstContact) {
-      const priorLog = await new LearningLogService().getRecent(user.id, 1);
-      if (priorLog.length === 0) {
-        const twilioService = new TwilioService();
-        await twilioService.sendMessage(
-          phoneNumber,
-          buildOnboarding(user.name, true)
-        );
-        // Si el primer mensaje era solo un saludo/ayuda/vacío, la
-        // bienvenida ya lo respondió: cerramos sin re-procesar (evita
-        // doble bienvenida). Si trajo un gasto/comando real, seguimos.
-        const greetingOnly =
-          !MessageParser.hasMedia(data.webhookBody) &&
-          (!message ||
-            MessageParser.isCommandMessage(message).command === "inicio" ||
-            MessageParser.parseHelpCommand(message) !== null);
-        if (greetingOnly) {
-          await snap.ref.update({ status: "completed" });
-          return;
+    const hasMedia = MessageParser.hasMedia(data.webhookBody);
+    if (!hasMedia) {
+      const help = MessageParser.parseHelpCommand(message);
+      // Un botón público antiguo debe abrir el menú habitual si ya se vinculó el número.
+      const greeting = (data.provider === "meta" && !help && !!guestTopicFor(message)) ||
+        MessageParser.isCommandMessage(message).command === "inicio" ||
+        /^(?:hola[!¡.]*|gepres design|apps|servicios|gastos de gepres)$/.test(normalize(message));
+      if (help || greeting) {
+        await new ChatActionService(user.id, data).handleResponse(message, reply);
+        const topic = help && resolveHelpTopic(help.rest);
+        if (greeting) {
+          await reply(buildOnboarding(user.name), menuChoices);
+        } else if (topic) {
+          await reply(buildHelpTopic(topic));
+        } else {
+          await reply(buildHelpMenu(), [
+            { id: "gd_wallet", title: "Mi bolsillo" },
+            { id: "gd_summary", title: "Resumen de hoy" },
+            { id: "gd_feedback", title: "Proponer mejora" },
+          ]);
         }
+        await snap.ref.update({ status: "completed" });
+        return;
       }
     }
 
@@ -202,10 +266,12 @@ async function handleQueueDoc(
       account = await accountService.resolveActiveAccount(user.id);
     } catch (accErr) {
       if (accErr instanceof NoCanonicalAccountError) {
+        if (!hasMedia && await handleGastosCommand(user, null, reply, data, message)) {
+          await snap.ref.update({ status: "completed" });
+          return;
+        }
         const webapp = process.env.WEBAPP_URL;
-        const twilioService = new TwilioService();
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "👋 Casi listo. Aún no tienes una *cuenta* creada, " +
           "así que todavía no puedo registrar tus gastos.\n\n" +
           "Crea tu cuenta desde la app (sección *Cuentas*)" +
@@ -220,25 +286,23 @@ async function handleQueueDoc(
       }
       throw accErr;
     }
-    logger.info(
-      `💳 Active account: ${account.id} (${account.nombre}, ${account.moneda})`
-    );
+    logger.info("Active account resolved");
 
-    // Check if message has media
-    const hasMedia = MessageParser.hasMedia(data.webhookBody);
+    // Un adjunto nunca confirma una acción anterior.
 
-    if (hasMedia && data.webhookBody.MediaUrl0) {
+    if (hasMedia) {
+      await new ChatActionService(user.id, data).handleResponse("", reply);
       const mediaContentType = data.webhookBody.MediaContentType0 || "";
 
       // Check if it's an audio file
       if (MediaDownloader.isValidAudioType(mediaContentType)) {
-        await processAudioMessage(user, account, phoneNumber, data.webhookBody, snap);
+        await processAudioMessage(user, account, reply, data.webhookBody, snap);
       } else {
         // Process as image
-        await processImageMessage(user, account, phoneNumber, data.webhookBody, snap);
+        await processImageMessage(user, account, reply, data.webhookBody, snap);
       }
     } else if (message) {
-      await processTextMessage(user, account, phoneNumber, message, snap);
+      await processTextMessage(user, account, reply, message, snap);
     } else {
       logger.warn("Message with no text and no media");
       await snap.ref.update({
@@ -247,7 +311,7 @@ async function handleQueueDoc(
       });
     }
   } catch (error) {
-    logger.error(`Error processing queue item ${queueId}:`, error);
+    logger.error(`Error processing queue item ${queueId}`, errorLogFields(error));
 
     const retryCount = data.retryCount || 0;
 
@@ -260,18 +324,17 @@ async function handleQueueDoc(
     } else {
       await snap.ref.update({
         status: "failed",
+        ...(data.guestTopic ? { phoneNumber: FieldValue.delete() } : {}),
         error: error instanceof Error ? error.message : "Unknown error",
       });
 
+      if (data.farewellUntilMs !== undefined || data.guestTopic) return;
       try {
-        const phoneNumber = MessageParser.normalizePhoneNumber(data.phoneNumber);
-        const twilioService = new TwilioService();
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "❌ Error al procesar tu mensaje después de varios intentos. Por favor intenta de nuevo más tarde."
         );
       } catch (sendError) {
-        logger.error("Error sending failure notification:", sendError);
+        logger.error("Error sending failure notification", errorLogFields(sendError));
       }
     }
   }
@@ -283,14 +346,12 @@ async function handleQueueDoc(
 // Los comandos sin IA (saldo/ayuda/regex) NO pasan por acá → siguen.
 async function aiQuotaBlocked(
   userId: string,
-  phoneNumber: string,
+  reply: Reply,
   snap: FirebaseFirestore.DocumentSnapshot
 ): Promise<boolean> {
   const q = await checkQuota(userId);
   if (!q.blocked) return false;
-  const twilioService = new TwilioService();
-  await twilioService.sendMessage(
-    phoneNumber,
+  await reply(
     "🚫 Alcanzaste tu *límite mensual de IA*.\n\n" +
     `Se reinicia el *${q.resetAt}*. Mientras tanto, los comandos sin IA ` +
     "(*saldo*, *ayuda*, *resumen*) siguen funcionando."
@@ -306,14 +367,12 @@ async function aiQuotaBlocked(
 // item `failed` a propósito → dispara `whatsapp_queue_failed` para que el
 // admin reciba la alerta (no es error del usuario, sino del proveedor).
 async function handleLowBalance(
-  twilioService: TwilioService,
-  phoneNumber: string,
+  reply: Reply,
   snap: FirebaseFirestore.DocumentSnapshot,
   error: unknown
 ): Promise<void> {
-  logger.error("Anthropic low balance:", error);
-  await twilioService.sendMessage(
-    phoneNumber,
+  logger.error("Anthropic low balance", errorLogFields(error));
+  await reply(
     "⚠️ El servicio de IA está temporalmente sin saldo, contacta al admin."
   );
   await snap.ref.update({
@@ -326,35 +385,25 @@ async function handleLowBalance(
  * Process image messages (receipts, Yape/Plin screenshots)
  * @param {UserData} user - User data
  * @param {Account} account - Active account
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {TwilioWebhookBody} webhookBody - Twilio webhook body
  * @param {FirebaseFirestore.DocumentSnapshot} snap - Firestore document snapshot
  */
 async function processImageMessage(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   webhookBody: TwilioWebhookBody,
   snap: FirebaseFirestore.DocumentSnapshot
 ): Promise<void> {
-  const twilioService = new TwilioService();
-
   try {
-    if (await aiQuotaBlocked(user.id, phoneNumber, snap)) return;
-    await twilioService.sendMessage(phoneNumber, "⏳ Procesando imagen...");
+    if (await aiQuotaBlocked(user.id, reply, snap)) return;
+    await reply("⏳ Procesando imagen...");
 
-    // Download image from Twilio
-    if (!webhookBody.MediaUrl0) {
-      throw new Error("No media URL found");
-    }
-
-    const mediaResult = await MediaDownloader.downloadTwilioMedia(
-      webhookBody.MediaUrl0
-    );
+    const mediaResult = await downloadAttachment(webhookBody);
 
     if (!mediaResult) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ No pude descargar la imagen. Por favor intenta de nuevo."
       );
       await snap.ref.update({ status: "completed", error: "Failed to download media" });
@@ -362,8 +411,7 @@ async function processImageMessage(
     }
 
     if (!MediaDownloader.isValidImageType(mediaResult.mimeType)) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ Formato de imagen no soportado. Por favor envía una imagen en formato JPG, PNG o WebP."
       );
       await snap.ref.update({ status: "completed", error: "Invalid image type" });
@@ -380,45 +428,38 @@ async function processImageMessage(
     );
 
     if (!extractionResult) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ No pude extraer información de la imagen. Asegúrate de enviar un comprobante o captura de pago clara."
       );
       await snap.ref.update({ status: "completed", error: "No data extracted from image" });
       return;
     }
 
-    logger.info("✅ Extraction successful:", extractionResult);
+    logger.info("Receipt extraction successful");
 
-    // Receipt date is explicit document data extracted by Vision (LLM).
-    let fechaExplicitISO: string | undefined;
-    if (extractionResult.fecha) {
-      const d = new Date(extractionResult.fecha);
-      if (!isNaN(d.getTime())) fechaExplicitISO = d.toISOString();
+    const item = snap.data() as WhatsAppQueueDocument;
+    const caption = MessageParser.sanitizeInput(webhookBody.Body ?? "");
+    const merged = mergeReceipt(caption, extractionResult, item.createdAt.toDate());
+    if (merged.invalid) {
+      await reply(invalidAmount);
+      await snap.ref.update({ status: "completed", error: "ambiguous caption" });
+      return;
     }
-
-    const classifyText = [
-      extractionResult.descripcion,
-      extractionResult.categoria,
-      extractionResult.comercio,
-    ]
-      .filter(Boolean)
-      .join(" ");
-
+    if (movementIntent(caption)) {
+      await proposeMovement(user, account, reply, item, caption, {
+        amount: extractionResult.monto, currency: extractionResult.moneda || undefined, date: merged.date,
+      });
+      await snap.ref.update({ status: "completed" });
+      return;
+    }
     await finalizeAndRegisterExpense({
-      user,
-      account,
-      phoneNumber,
-      snap,
-      channel: "image",
-      rawText: classifyText,
-      description: extractionResult.descripcion,
-      amount: extractionResult.monto,
-      successTitle: "✅ *Gasto registrado por imagen!*",
-      explicitCurrency: extractionResult.moneda || undefined,
-      paymentHint: extractionResult.metodoPago,
+      user, account, reply, snap, channel: "image",
+      rawText: [caption, merged.description, extractionResult.comercio].filter(Boolean).join(" "),
+      description: merged.description, amount: merged.amount,
+      successTitle: "Gasto por imagen", warning: merged.conflict,
+      explicitCurrency: merged.currency, paymentHint: merged.payment,
       categoryHint: extractionResult.categoria || undefined,
-      fechaExplicitISO: fechaExplicitISO,
+      fechaExplicitISO: merged.date,
       comercio: extractionResult.comercio,
     });
   } catch (error) {
@@ -426,12 +467,11 @@ async function processImageMessage(
     // y reprocessPendingQueue lo reintenta (no quemar el intento como failed).
     if (isTransientError(error)) throw error;
     if (isLowBalanceError(error)) {
-      await handleLowBalance(twilioService, phoneNumber, snap, error);
+      await handleLowBalance(reply, snap, error);
       return;
     }
-    logger.error("Error processing image message:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error processing image message", errorLogFields(error));
+    await reply(
       "❌ Error al procesar la imagen. Por favor intenta de nuevo."
     );
     await snap.ref.update({
@@ -445,35 +485,25 @@ async function processImageMessage(
  * Process audio messages (voice notes with expense information)
  * @param {UserData} user - User data
  * @param {Account} account - Active account
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {TwilioWebhookBody} webhookBody - Twilio webhook body
  * @param {FirebaseFirestore.DocumentSnapshot} snap - Firestore document snapshot
  */
 async function processAudioMessage(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   webhookBody: TwilioWebhookBody,
   snap: FirebaseFirestore.DocumentSnapshot
 ): Promise<void> {
-  const twilioService = new TwilioService();
-
   try {
-    if (await aiQuotaBlocked(user.id, phoneNumber, snap)) return;
-    await twilioService.sendMessage(phoneNumber, "🎤 Procesando audio...");
+    if (await aiQuotaBlocked(user.id, reply, snap)) return;
+    await reply("🎤 Procesando audio...");
 
-    // Download audio from Twilio
-    if (!webhookBody.MediaUrl0) {
-      throw new Error("No media URL found");
-    }
-
-    const mediaResult = await MediaDownloader.downloadTwilioMedia(
-      webhookBody.MediaUrl0
-    );
+    const mediaResult = await downloadAttachment(webhookBody);
 
     if (!mediaResult) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ No pude descargar el audio. Por favor intenta de nuevo."
       );
       await snap.ref.update({ status: "completed", error: "Failed to download audio" });
@@ -481,8 +511,7 @@ async function processAudioMessage(
     }
 
     if (!MediaDownloader.isValidAudioType(mediaResult.mimeType)) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ Formato de audio no soportado. Por favor envía un audio válido."
       );
       await snap.ref.update({ status: "completed", error: "Invalid audio type" });
@@ -490,7 +519,7 @@ async function processAudioMessage(
     }
 
     // Transcribe audio using Whisper
-    logger.info("🎤 Transcribing audio with Whisper...");
+    logger.info("🎤 Transcribing audio note...");
     const transcriptionService = new TranscriptionService();
     const audioBuffer = Buffer.from(mediaResult.base64, "base64");
     const transcription = await transcriptionService.transcribeAudio(
@@ -500,23 +529,41 @@ async function processAudioMessage(
     );
 
     if (!transcription) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ No pude transcribir el audio. Asegúrate de hablar claro y en español."
       );
       await snap.ref.update({ status: "completed", error: "Transcription failed" });
       return;
     }
 
-    logger.info(`✅ Transcription: ${transcription}`);
+    logger.info("Audio transcription received");
 
     // Process transcription as text message
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       `📝 Entendí: "${transcription}"\n\n⏳ Procesando...`
     );
 
-    // Parse expense from transcription using Anthropic
+    const item = snap.data() as WhatsAppQueueDocument;
+    const spoken = readInput(transcription, item.createdAt.toDate());
+    if (movementIntent(transcription)) {
+      await proposeMovement(user, account, reply, item, transcription);
+      await snap.ref.update({ status: "completed" });
+      return;
+    }
+    if (spoken.invalid || transcription.length > 500 ||
+        /^(?:transferir|transferencia|transferi)\b/.test(normalize(transcription))) {
+      await reply(invalidAmount);
+      await snap.ref.update({ status: "completed", error: "ambiguous audio" });
+      return;
+    }
+    if (spoken.amount && spoken.description) {
+      await finalizeAndRegisterExpense({
+        user, account, reply, snap, channel: "audio", rawText: transcription,
+        description: spoken.description, amount: spoken.amount, successTitle: "Gasto por voz",
+      });
+      return;
+    }
+    // Usa el modelo para frases con importes dictados en letras.
     const anthropicService = new AnthropicService();
     const parseResult = await anthropicService.parseExpenseMessage(
       transcription,
@@ -524,8 +571,7 @@ async function processAudioMessage(
     );
 
     if (!parseResult.success || !parseResult.expenseData) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "❌ No pude identificar un gasto en tu audio. Intenta decir algo como:\n" +
         "\"Gasté 25 soles en almuerzo\" o \"50 en taxi\""
       );
@@ -536,24 +582,27 @@ async function processAudioMessage(
     await finalizeAndRegisterExpense({
       user,
       account,
-      phoneNumber,
+      reply,
       snap,
       channel: "audio",
       rawText: transcription,
+      fechaExplicitISO: parseResult.expenseData.horaDictada ?
+        new Date(parseResult.expenseData.fecha + "T" + parseResult.expenseData.horaDictada + "-05:00").toISOString() :
+        undefined,
       description: parseResult.expenseData.descripcion,
       amount: parseResult.expenseData.monto,
-      successTitle: "✅ *Gasto registrado por audio!*",
+      successTitle: "Gasto por voz",
+      paymentHint: parseResult.expenseData.metodoPago || undefined,
       categoryHint: parseResult.expenseData.categoria || undefined,
     });
   } catch (error) {
     if (isTransientError(error)) throw error;
     if (isLowBalanceError(error)) {
-      await handleLowBalance(twilioService, phoneNumber, snap, error);
+      await handleLowBalance(reply, snap, error);
       return;
     }
-    logger.error("Error processing audio message:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error processing audio message", errorLogFields(error));
+    await reply(
       "❌ Error al procesar el audio. Por favor intenta de nuevo."
     );
     await snap.ref.update({
@@ -567,51 +616,28 @@ async function processAudioMessage(
  * Process text messages (commands or expense descriptions)
  * @param {UserData} user - User data
  * @param {Account} account - Active account
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {string} message - Text message content
  * @param {FirebaseFirestore.DocumentSnapshot} snap - Firestore document snapshot
  */
 async function processTextMessage(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   message: string,
   snap: FirebaseFirestore.DocumentSnapshot
 ): Promise<void> {
-  const twilioService = new TwilioService();
-
   try {
-    // Confirmación de una acción pendiente (estado de conversación).
-    // PRIMERO: un "sí/no" suelto debe interpretarse como respuesta,
-    // no como gasto/comando.
-    const pendingService = new PendingActionService();
-    const pending = await pendingService.get(user.id);
-    if (pending) {
-      const conf = MessageParser.parseConfirmation(message);
-      if (conf === "yes") {
-        await executePendingAction(phoneNumber, pending);
-        await pendingService.clear(user.id);
-        await snap.ref.update({ status: "completed" });
-        return;
-      }
-      if (conf === "no") {
-        await pendingService.clear(user.id);
-        await twilioService.sendMessage(
-          phoneNumber,
-          "👍 Ok, no hice ningún cambio."
-        );
-        await snap.ref.update({ status: "completed" });
-        return;
-      }
-      // Mensaje no relacionado → se abandona la confirmación y se
-      // procesa normal (no dejar al usuario atrapado).
-      await pendingService.clear(user.id);
+    const item = snap.data() as WhatsAppQueueDocument;
+    if (await handleGastosCommand(user, account, reply, item, message)) {
+      await snap.ref.update({ status: "completed" });
+      return;
     }
 
     // Account commands (usar cuenta / cuenta actual / cuenta principal)
     const accountCommand = MessageParser.parseAccountCommand(message);
     if (accountCommand) {
-      await handleAccountCommand(user, account, phoneNumber, accountCommand);
+      await handleAccountCommand(user, account, reply, accountCommand);
       await snap.ref.update({ status: "completed" });
       return;
     }
@@ -619,19 +645,7 @@ async function processTextMessage(
     // Bot commands (saldo / ingreso / transferir / pendientes / historial)
     const botCommand = MessageParser.parseBotCommand(message);
     if (botCommand) {
-      await handleBotCommand(user, account, phoneNumber, botCommand);
-      await snap.ref.update({ status: "completed" });
-      return;
-    }
-
-    // Ayuda: "ayuda" (menú) / "ayuda <tema>" (detalle).
-    const helpCmd = MessageParser.parseHelpCommand(message);
-    if (helpCmd) {
-      const topic = resolveHelpTopic(helpCmd.rest);
-      await twilioService.sendMessage(
-        phoneNumber,
-        topic ? buildHelpTopic(topic) : buildHelpMenu()
-      );
+      await handleBotCommand(user, account, reply, botCommand);
       await snap.ref.update({ status: "completed" });
       return;
     }
@@ -639,7 +653,7 @@ async function processTextMessage(
     // Consultas de solo-lectura ("cuanto gaste hoy", "mis categorias"…).
     const queryCmd = MessageParser.parseQueryCommand(message);
     if (queryCmd) {
-      await handleQueryCommand(user, account, phoneNumber, queryCmd);
+      await handleQueryCommand(user, account, reply, queryCmd);
       await snap.ref.update({ status: "completed" });
       return;
     }
@@ -648,7 +662,7 @@ async function processTextMessage(
     // Deja una acción pendiente de confirmación (sí/no).
     const editCmd = MessageParser.parseEditCommand(message);
     if (editCmd) {
-      await handleEditCommand(user, phoneNumber, editCmd);
+      await handleEditCommand(user, reply, editCmd, item);
       await snap.ref.update({ status: "completed" });
       return;
     }
@@ -657,20 +671,26 @@ async function processTextMessage(
     const commandCheck = MessageParser.isCommandMessage(message);
 
     if (commandCheck.isCommand) {
-      await handleCommand(user, phoneNumber, commandCheck.command || "");
+      await handleCommand(user, reply, commandCheck.command || "");
       await snap.ref.update({ status: "completed" });
       return;
     }
 
+    const parsedInput = readInput(message, item.createdAt.toDate());
+    if (parsedInput.invalid || (parsedInput.date && !parsedInput.amount && !parsedInput.description)) {
+      await reply(invalidAmount);
+      await snap.ref.update({ status: "completed", error: "ambiguous input" });
+      return;
+    }
     // Try to parse as expense with regex first
-    const parsedExpense = MessageParser.parseExpenseFromText(message);
+    const parsedExpense = parsedInput.amount && parsedInput.description ? parsedInput : null;
 
     if (parsedExpense) {
       // Successfully parsed with regex
       await registerExpenseFromParsed(
         user,
         account,
-        phoneNumber,
+        reply,
         parsedExpense.amount,
         parsedExpense.description,
         snap,
@@ -679,20 +699,25 @@ async function processTextMessage(
       return;
     }
 
+    if (parsedInput.amount && !parsedInput.description) {
+      await reply("Agrega una descripción al importe, por ejemplo *25 comida*.");
+      await snap.ref.update({ status: "completed" });
+      return;
+    }
+
     // Fallback a IA: recién acá consume tokens → se aplica cuota
     // (los comandos/queries/regex de arriba no pasan por aquí).
-    if (await aiQuotaBlocked(user.id, phoneNumber, snap)) return;
+    if (await aiQuotaBlocked(user.id, reply, snap)) return;
 
-    logger.info("Using Anthropic to parse message:", message);
+    logger.info("Using Anthropic to parse message");
     const anthropicService = new AnthropicService();
     const parseResult = await anthropicService.parseExpenseMessage(message, {
       userId: user.id,
     });
 
     if (!parseResult.success || !parseResult.expenseData) {
-      logger.warn("Failed to parse expense:", parseResult.error);
-      await twilioService.sendMessage(
-        phoneNumber,
+      logger.warn("Failed to parse expense");
+      await reply(
         "❌ No pude entender el formato del gasto.\n\n" +
         "💡 Formatos correctos:\n" +
         "• \"50 almuerzo\"\n" +
@@ -711,22 +736,22 @@ async function processTextMessage(
     await registerExpenseFromParsed(
       user,
       account,
-      phoneNumber,
+      reply,
       parseResult.expenseData.monto,
       parseResult.expenseData.descripcion,
       snap,
       message,
-      parseResult.expenseData.categoria
+      parseResult.expenseData.categoria,
+      true
     );
   } catch (error) {
     if (isTransientError(error)) throw error;
     if (isLowBalanceError(error)) {
-      await handleLowBalance(twilioService, phoneNumber, snap, error);
+      await handleLowBalance(reply, snap, error);
       return;
     }
-    logger.error("Error processing text message:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error processing text message", errorLogFields(error));
+    await reply(
       "❌ Error al procesar tu mensaje. Por favor intenta de nuevo."
     );
     await snap.ref.update({
@@ -752,13 +777,14 @@ function levelToSource(level: string): LearningSource {
 interface FinalizeArgs {
   user: UserData;
   account: Account;
-  phoneNumber: string;
+  reply: Reply;
   snap: FirebaseFirestore.DocumentSnapshot;
   channel: "text" | "image" | "audio";
   rawText: string;
   description: string;
   amount: number;
   successTitle: string;
+  warning?: string;
   explicitCurrency?: string;
   paymentHint?: string;
   categoryHint?: string;
@@ -774,19 +800,16 @@ interface FinalizeArgs {
  * @return {Promise<void>} resolves when done
  */
 async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
-  const twilioService = new TwilioService();
   const inferenceService = new InferenceService();
   const expenseService = new ExpenseService();
   const learningLog = new LearningLogService();
-  const anthropicService = new AnthropicService();
-  const { user, account, phoneNumber, snap } = args;
+  const { user, account, reply, snap } = args;
 
   const matchText = args.rawText || args.description;
 
   const amountCheck = MessageParser.validateAmount(args.amount);
   if (!amountCheck.ok || amountCheck.value === undefined) {
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       `❌ ${amountCheck.error}\n\nEjemplo: "50 almuerzo"`
     );
     await snap.ref.update({ status: "completed", error: amountCheck.error });
@@ -800,15 +823,14 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     queueDoc.createdAt.toDate() :
     new Date();
 
-  // Idempotencia (§ C.1): Twilio puede reintentar el webhook.
+  // Los proveedores pueden repetir una entrega.
   if (messageSid) {
     const dup = await expenseService.findByMessageSid(messageSid);
     if (dup) {
       logger.info(
-        `Duplicate messageSid ${messageSid} → expense ${dup.id}, skipping`
+        `Duplicate delivery for expense ${dup.id}, skipping`
       );
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "ℹ️ Este gasto ya estaba registrado. No lo dupliqué."
       );
       await snap.ref.update({ status: "completed", error: "duplicate" });
@@ -821,35 +843,19 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     matchText,
     args.categoryHint
   );
-  const payment = await inferenceService.resolvePaymentMethod(
-    user.id,
-    matchText,
-    args.paymentHint
-  );
-
-  // § G.1: método ambiguo → desambiguar con Anthropic contra los
-  // métodos conocidos del usuario antes de marcarlo "otro"/needsReview.
-  let metodoPago = payment.metodoPago;
-  let paymentSource: typeof payment.source = payment.source;
-  let paymentNeedsReview = payment.needsReview;
-  if (paymentNeedsReview && args.paymentHint) {
-    const methods = await inferenceService.getPaymentMethods(user.id);
-    const nameToId = new Map<string, string>();
-    ["yape", "plin", "efectivo", "transferencia", "tarjeta"].forEach((d) =>
-      nameToId.set(d, d)
-    );
-    methods.forEach((mth) => nameToId.set(mth.nombre, mth.id));
-    const picked = await anthropicService.disambiguatePaymentMethod(
-      args.paymentHint,
-      Array.from(nameToId.keys()),
-      { userId: user.id }
-    );
-    if (picked) {
-      metodoPago = nameToId.get(picked) ?? picked;
-      paymentSource = "inferred";
-      paymentNeedsReview = false;
-    }
+  const methods = await inferenceService.getPaymentMethods(user.id);
+  const paymentText = args.channel === "image" ? queueDoc.webhookBody.Body || "" : matchText;
+  const payment = catalogPayment(paymentText, methods, args.paymentHint, account.cardType,
+    paymentPreference(user, methods));
+  if (!payment.options.length) {
+    await reply(unavailable + (methods.length ? "\n\n" + methodList(methods) : ""));
+    await snap.ref.update({ status: "completed" });
+    return;
   }
+  const ambiguous = payment.options.length > 1;
+  const method = ambiguous ? undefined : payment.options[0];
+  const metodoPago = method?.id ?? "";
+  const paymentSource = payment.source;
 
   const currency = args.explicitCurrency ?
     { moneda: args.explicitCurrency, source: "text" as const } :
@@ -861,13 +867,13 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     fechaISO = args.fechaExplicitISO;
     dateSource = "llm";
   } else {
-    const parsed = MessageParser.parseDateFromText(matchText);
+    const parsed = readWhen(matchText, messageDate).date;
     if (parsed) {
       fechaISO = parsed.toISOString();
       dateSource = "regex";
     } else if (MessageParser.hasTemporalHint(matchText)) {
       // § G.1: el regex no resolvió pero hay pista temporal → LLM.
-      const llmDate = await anthropicService.parseRelativeDate(
+      const llmDate = await new AnthropicService().parseRelativeDate(
         matchText,
         messageDate.toISOString().slice(0, 10),
         { userId: user.id }
@@ -902,19 +908,21 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
 
   const voucherType = inferenceService.inferVoucherType(matchText);
 
-  const saveResult = await expenseService.saveExpense({
+  if (currency.moneda !== account.moneda) {
+    await reply("El gasto está en " + currency.moneda + " y " + account.nombre + " en " + account.moneda +
+      ". Elige una cuenta compatible con *usar cuenta nombre* y reenvía el gasto.");
+    await snap.ref.update({ status: "completed", error: "currency mismatch" });
+    return;
+  }
+  const expense: ExpenseData = {
     userId: user.id,
     accountId: account.id,
     monto: monto,
     categoria: classification.categoria,
     descripcion: args.description,
     fecha: fechaISO,
-    // `metodoPago` (no `payment.metodoPago`): incluye la desambiguación
-    // (§ G.1). Antes se persistía el valor PREVIO a desambiguar mientras
-    // al usuario se le mostraba el desambiguado → método guardado ≠
-    // mostrado, y el proyector de saldo del backend enrutaba mal
-    // bolsillo/cuenta en el caso ambiguo.
-    metodoPago: metodoPago,
+    // La selección pendiente se reemplaza por un ID vigente antes de escribir.
+    metodoPago,
     moneda: currency.moneda,
     subcategoria: classification.subcategoria,
     recurrente: false,
@@ -926,24 +934,39 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     dateSource: dateSource,
     paymentMethodSource: paymentSource,
     needsClassification: classification.needsClassification,
-    needsReview: paymentNeedsReview,
+    needsReview: false,
     amountFlagged: amountFlagged,
-    messageSid: messageSid,
-  });
+    ...(messageSid ? { messageSid } : {}),
+  };
+  if (args.channel !== "text" || amountFlagged || ambiguous || payment.warning || args.warning) {
+    const preview = [
+      ambiguous ? "" : "*¿Guardar este gasto?*", account.nombre + " · " + currency.moneda + " " + monto.toFixed(2),
+      args.description.slice(0, 180), localStamp(fechaISO),
+      "Categoría · " + classification.categoria,
+      method ? "Pago · " + method.nombre + (metodoPago === "efectivo" ? " (bolsillo)" : " (banco)") : "",
+      args.comercio, args.warning ? "⚠️ " + args.warning : "",
+      amountFlagged ? "⚠️ Importe mayor de lo habitual." : "",
+      payment.warning ? "⚠️ " + payment.warning : "",
+    ].filter(Boolean).join("\n");
+    await new ChatActionService(user.id, queueDoc).propose({
+      kind: "expense", expense, input: matchText, channel: args.channel, cardType: account.cardType ?? null,
+      ...(method ? { paymentName: method.nombre } : { options: payment.options, preview }),
+    }, preview, reply);
+    await snap.ref.update({ status: "completed" });
+    return;
+  }
+  const saveResult = await expenseService.saveExpense(expense, method?.nombre, account.cardType);
 
   if (!saveResult.success) {
-    logger.error("Failed to save expense:", saveResult.error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Failed to save expense");
+    await reply(
       "❌ Error al registrar el gasto. Por favor intenta de nuevo."
     );
     await snap.ref.update({ status: "failed", error: saveResult.error });
     return;
   }
 
-  // Dispara el proyector de saldo del backend para que el bolsillo se
-  // refleje en ~1s (sin esperar al cron de GitHub Actions, ≤5 min). NO
-  // se `await`-ea: si falla, el cron lo recoge igual.
+  // La confirmación de registro no implica que ya se aplicó el débito.
   triggerBalanceProjection(saveResult.expenseId!);
 
   await learningLog.append(user.id, {
@@ -966,10 +989,12 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     `💰 Monto: ${currency.moneda} ${monto.toFixed(2)}\n` +
     `📝 Descripción: ${args.description}\n` +
     `🏷️ Categoría: ${classification.categoria}\n` +
-    `💳 Método: ${metodoPago}`;
+    `💳 Método: ${method?.nombre}`;
   if (classification.subcategoria) {
     msg += `\n📂 Subcategoría: ${classification.subcategoria}`;
   }
+  msg += "\nCuenta · " + account.nombre + (metodoPago === "efectivo" ? " (bolsillo)" : " (banco)") +
+    "\nFecha · " + localStamp(fechaISO) + "\nEl saldo se actualizará por separado.";
   if (args.comercio) {
     msg += `\n🏪 Comercio: ${args.comercio}`;
   }
@@ -978,19 +1003,16 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
       "Quedó como *sin_clasificar*; puedes crear la categoría/subcategoría " +
       "o escribir \"pendientes\" para clasificarlo después.";
   }
-  if (paymentNeedsReview) {
-    msg += "\n\n⚠️ No reconocí el método de pago; quedó como *otro*. " +
-      "Revísalo o créalo en tus métodos de pago.";
-  }
+
   if (amountFlagged) {
     msg += "\n\n⚠️ Este monto es inusualmente alto vs tu histórico. " +
       "Si fue un error, escribe \"pendientes\" para corregirlo.";
   }
 
-  await twilioService.sendMessage(phoneNumber, msg);
+  await reply(msg);
   await snap.ref.update({ status: "completed" });
   logger.info(
-    `✅ ${args.channel} expense ${saveResult.expenseId} for user ${user.id}`
+    `✅ ${args.channel} expense ${saveResult.expenseId}`
   );
 }
 
@@ -998,42 +1020,43 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
  * Register expense from parsed text/regex/Anthropic data
  * @param {UserData} user - User data
  * @param {Account} account - Active account
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {number} amount - Expense amount
  * @param {string} description - Expense description
  * @param {FirebaseFirestore.DocumentSnapshot} snap - Firestore document snapshot
  * @param {string} rawText - Original message text
  * @param {string} [categoryHint] - Free-form category from the LLM (only
  *   when parsed by Anthropic; regex path has none)
+ * @param {boolean} [confirm] - Revisar importes extraídos por IA antes de guardar.
  */
 async function registerExpenseFromParsed(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   amount: number,
   description: string,
   snap: FirebaseFirestore.DocumentSnapshot,
   rawText: string,
-  categoryHint?: string
+  categoryHint?: string,
+  confirm = false
 ): Promise<void> {
   try {
     await finalizeAndRegisterExpense({
       user,
       account,
-      phoneNumber,
+      reply,
       snap,
       channel: "text",
       rawText: rawText,
       description: description,
       amount: amount,
-      successTitle: "✅ *Gasto registrado exitosamente!*",
+      successTitle: "✅ *Gasto guardado*",
+      warning: confirm ? "Verifica el importe interpretado." : undefined,
       categoryHint: categoryHint,
     });
   } catch (error) {
-    const twilioService = new TwilioService();
-    logger.error("Error registering expense:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error registering expense", errorLogFields(error));
+    await reply(
       "❌ Error al registrar el gasto. Por favor intenta de nuevo."
     );
     await snap.ref.update({
@@ -1047,17 +1070,16 @@ async function registerExpenseFromParsed(
  * Handle read-only queries: the bot should answer, not only record.
  * @param {UserData} user - User data
  * @param {Account} account - Active account (display currency)
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {QueryCommand} cmd - Parsed query command
  * @return {Promise<void>} resolves when done
  */
 async function handleQueryCommand(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   cmd: QueryCommand
 ): Promise<void> {
-  const twilioService = new TwilioService();
   const expenseService = new ExpenseService();
   const inferenceService = new InferenceService();
   const accountService = new AccountService();
@@ -1066,8 +1088,7 @@ async function handleQueryCommand(
     if (cmd.kind === "categories") {
       const cats = await inferenceService.getCategories(user.id);
       if (cats.length === 0) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "Aún no tienes categorías. Créalas en la app; mientras " +
           "tanto registro tus gastos como *sin_clasificar* y los " +
           "puedes ordenar luego (escribe *pendientes*)."
@@ -1085,8 +1106,7 @@ async function handleQueryCommand(
           );
         })
         .join("\n");
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🏷️ *Tus categorías*\n\n${lines}`
       );
       return;
@@ -1095,8 +1115,7 @@ async function handleQueryCommand(
     if (cmd.kind === "accounts") {
       const accts = await accountService.listCanonical(user.id);
       if (accts.length === 0) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "No encontré cuentas. Créalas en la app (sección Cuentas)."
         );
         return;
@@ -1112,8 +1131,7 @@ async function handleQueryCommand(
           return `• *${a.nombre}* (${a.moneda})${tags ? ` — ${tags}` : ""}`;
         })
         .join("\n");
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `💳 *Tus cuentas*\n\n${lines}\n\n` +
         "Cambia con: *usar cuenta <nombre>*"
       );
@@ -1122,18 +1140,9 @@ async function handleQueryCommand(
 
     if (cmd.kind === "payments") {
       const methods = await inferenceService.getPaymentMethods(user.id);
-      const defaults = [
-        "efectivo", "yape", "plin", "transferencia", "tarjeta",
-      ];
-      const propios = methods.map((p) => p.nombre).filter(Boolean);
-      let msg =
-        "💳 *Métodos de pago*\n\nSiempre disponibles:\n" +
-        defaults.map((d) => `• ${d}`).join("\n");
-      if (propios.length) {
-        msg += "\n\nTuyos:\n" + propios.map((p) => `• ${p}`).join("\n");
-      }
-      msg += "\n\nMenciónalo en el gasto: \"50 almuerzo con yape\".";
-      await twilioService.sendMessage(phoneNumber, msg);
+      await reply(methods.length ? "💳 *Tus métodos de pago*\n\n" + methodList(methods) +
+        "\n\nMenciona el método al enviar un gasto. Si hay varias tarjetas, te preguntaré cuál usaste." :
+        "Configura tus métodos de pago en Gastos antes de registrar un gasto.");
       return;
     }
 
@@ -1148,8 +1157,7 @@ async function handleQueryCommand(
         15
       );
       if (items.length === 0) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           `📭 No registraste gastos ${period.label}.`
         );
         return;
@@ -1163,8 +1171,7 @@ async function handleQueryCommand(
       const total = items
         .reduce((acc, it) => acc + it.monto, 0)
         .toFixed(2);
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🧾 *Gastos ${period.label}* (${items.length})\n\n${lines}\n\n` +
         `Σ ${account.moneda} ${total}`
       );
@@ -1185,8 +1192,7 @@ async function handleQueryCommand(
       const monto = summary.byCategory[key] ?? 0;
       const nombre =
         cats.find((c) => c.id === catId)?.nombre ?? cmd.categoria;
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🏷️ *${nombre}* — ${period.label}\n` +
         `💰 ${account.moneda} ${monto.toFixed(2)}` +
         (monto === 0 ?
@@ -1197,8 +1203,7 @@ async function handleQueryCommand(
     }
 
     if (summary.count === 0) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `📭 No registraste gastos ${period.label}.`
       );
       return;
@@ -1213,8 +1218,7 @@ async function handleQueryCommand(
       .slice(0, 5)
       .map(([id, amt]) => `  • ${nameOf(id)}: ${amt.toFixed(2)}`)
       .join("\n");
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       `📊 *${period.label}*\n\n` +
       `💰 Total de ${period.label}: ` +
       `${account.moneda} ${summary.total.toFixed(2)}\n` +
@@ -1222,148 +1226,45 @@ async function handleQueryCommand(
       `*Top categorías de ${period.label}:*\n${top}`
     );
   } catch (error) {
-    logger.error("Error handling query command:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error handling query command", errorLogFields(error));
+    await reply(
       "❌ No pude obtener esa información. Intenta de nuevo."
     );
   }
 }
 
-/**
- * Edición del último gasto: valida y deja una acción pendiente de
- * confirmación (no muta nada todavía — eso lo hace executePendingAction
- * al recibir "sí").
- * @param {UserData} user - User data
- * @param {string} phoneNumber - User's phone number
- * @param {EditCommand} cmd - Parsed edit command
- * @return {Promise<void>} resolves when done
- */
+// El importe se vuelve a comprobar en la transacción de confirmación.
 async function handleEditCommand(
-  user: UserData,
-  phoneNumber: string,
-  cmd: EditCommand
+  user: UserData, reply: Reply, cmd: EditCommand, item: WhatsAppQueueDocument
 ): Promise<void> {
-  const twilioService = new TwilioService();
-  const expenseService = new ExpenseService();
-  const pendingService = new PendingActionService();
-
-  const last = await expenseService.getLastExpense(user.id);
+  const last = await new ExpenseService().getLastExpense(user.id);
   if (!last) {
-    await twilioService.sendMessage(
-      phoneNumber,
-      "No encontré un gasto reciente tuyo para modificar."
-    );
+    await reply("No encontré un gasto reciente para modificar.");
     return;
   }
-
-  if (cmd.kind === "delete_last") {
-    await pendingService.set(user.id, {
-      kind: "delete_last",
-      expenseId: last.id,
-      descripcion: last.descripcion,
-      moneda: last.moneda,
-      montoActual: last.monto,
-    });
-    await twilioService.sendMessage(
-      phoneNumber,
-      "🗑️ ¿Borro tu último gasto?\n\n" +
-      `*${last.moneda} ${last.monto.toFixed(2)}* — ${last.descripcion}\n\n` +
-      "Responde *sí* o *no*."
-    );
+  const amount = cmd.kind === "delete_last" ? null : MessageParser.validateAmount(cmd.monto).value;
+  if (amount === undefined || amount === 0) {
+    await reply("Escribe un importe mayor a cero.");
     return;
   }
-
-  // correct_amount
-  const check = MessageParser.validateAmount(cmd.monto);
-  if (!check.ok || check.value === undefined) {
-    await twilioService.sendMessage(phoneNumber, `❌ ${check.error}`);
-    return;
-  }
-  await pendingService.set(user.id, {
-    kind: "correct_amount",
-    expenseId: last.id,
-    descripcion: last.descripcion,
-    moneda: last.moneda,
-    montoActual: last.monto,
-    montoNuevo: check.value,
-  });
-  await twilioService.sendMessage(
-    phoneNumber,
-    `✏️ ¿Corrijo el monto de *${last.descripcion}*?\n\n` +
-    `${last.moneda} ${last.monto.toFixed(2)} → ` +
-    `*${last.moneda} ${check.value.toFixed(2)}*\n\n` +
-    "Responde *sí* o *no*."
-  );
+  await new ChatActionService(user.id, item).propose({
+    kind: "edit", expenseId: last.id, previous: last.monto, amount,
+  }, (amount === null ? "¿Borrar el último gasto?" : "¿Corregir el último gasto?") +
+    "\n" + last.descripcion + " · " + last.moneda + " " + last.monto.toFixed(2) +
+    (amount === null ? "" : " → " + amount.toFixed(2)), reply);
 }
 
-/**
- * Ejecuta una acción confirmada (el usuario respondió "sí").
- * @param {string} phoneNumber - User's phone number
- * @param {PendingAction} pending - The confirmed pending action
- * @return {Promise<void>} resolves when done
- */
-async function executePendingAction(
-  phoneNumber: string,
-  pending: PendingAction
-): Promise<void> {
-  const twilioService = new TwilioService();
-  const expenseService = new ExpenseService();
-
-  if (pending.kind === "delete_last") {
-    const ok = await expenseService.deleteExpense(pending.expenseId);
-    await twilioService.sendMessage(
-      phoneNumber,
-      ok ?
-        `🗑️ Listo, borré *${pending.moneda} ` +
-          `${pending.montoActual.toFixed(2)}* — ${pending.descripcion}.` :
-        "❌ No pude borrar el gasto. Intenta de nuevo."
-    );
-    return;
-  }
-
-  // correct_amount
-  if (pending.montoNuevo === undefined) {
-    await twilioService.sendMessage(
-      phoneNumber,
-      "❌ No tengo el nuevo monto. Intenta de nuevo."
-    );
-    return;
-  }
-  const ok = await expenseService.updateAmount(
-    pending.expenseId,
-    pending.montoNuevo
-  );
-  await twilioService.sendMessage(
-    phoneNumber,
-    ok ?
-      `✅ Listo: *${pending.descripcion}* ahora es ` +
-        `${pending.moneda} ${pending.montoNuevo.toFixed(2)}.` :
-      "❌ No pude actualizar el monto. Intenta de nuevo."
-  );
-}
-
-/**
- * Handle bot commands (wallet, pendientes, historial)
- * @param {UserData} user - User data
- * @param {Account} account - Active account
- * @param {string} phoneNumber - User's phone number
- * @param {BotCommand} cmd - Parsed bot command
- * @return {Promise<void>} resolves when done
- */
 async function handleBotCommand(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   cmd: BotCommand
 ): Promise<void> {
-  const twilioService = new TwilioService();
   const accountService = new AccountService();
   const expenseService = new ExpenseService();
   const learningLog = new LearningLogService();
   // El web app es dueño del saldo/ledger (decisión "Opción A"). Por
-  // WhatsApp solo se LEE el saldo canónico; ingreso/transferencia/
-  // movimientos se gestionan en la app.
+  // Las transferencias entre cuentas y el listado detallado siguen en la web.
   const appHint = process.env.WEBAPP_URL ?
     `:\n${process.env.WEBAPP_URL}` :
     " (sección *Cuentas*).";
@@ -1371,8 +1272,7 @@ async function handleBotCommand(
   try {
     switch (cmd.kind) {
     case "saldo": {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🧮 *${account.nombre}*\n💱 ${account.moneda}\n` +
           `💰 Saldo: ${account.moneda} ${account.saldo.toFixed(2)}`
       );
@@ -1381,7 +1281,7 @@ async function handleBotCommand(
     case "saldos": {
       const all = await accountService.listCanonical(user.id);
       if (all.length === 0) {
-        await twilioService.sendMessage(phoneNumber, "No tienes cuentas.");
+        await reply("No tienes cuentas.");
         break;
       }
       const lines = all
@@ -1391,15 +1291,13 @@ async function handleBotCommand(
             `${a.moneda} ${a.saldo.toFixed(2)}`
         )
         .join("\n");
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🧮 *Saldos por cuenta*\n\n${lines}`
       );
       break;
     }
     case "movimientos": {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "📜 El detalle de *movimientos* está en la app" +
         `${appHint}\n\n` +
         "Aquí puedo mostrarte tus gastos: escribe " +
@@ -1408,18 +1306,11 @@ async function handleBotCommand(
       break;
     }
     case "ingreso": {
-      await twilioService.sendMessage(
-        phoneNumber,
-        "💡 Los *ingresos* se registran desde la app" +
-        `${appHint}\n\n` +
-        "Por WhatsApp registro tus *gastos*. Para ver cuánto " +
-        "tienes, escribe *saldo*."
-      );
+      await reply(buildHelpTopic("movimientos"));
       break;
     }
     case "transferir": {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "💡 Las *transferencias entre cuentas* se hacen desde " +
         `la app${appHint}\n\n` +
         "Por WhatsApp registro gastos y te muestro tu *saldo* " +
@@ -1430,8 +1321,7 @@ async function handleBotCommand(
     case "pendientes": {
       const pend = await expenseService.getPending(user.id, 15);
       if (pend.length === 0) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "✅ No tienes gastos pendientes."
         );
         break;
@@ -1451,8 +1341,7 @@ async function handleBotCommand(
           );
         })
         .join("\n");
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🗂️ *Pendientes*\n\n${lines}\n\n` +
           "Clasificar: clasificar <id> <categoria> [subcategoria]"
       );
@@ -1461,8 +1350,7 @@ async function handleBotCommand(
     case "clasificar": {
       const exp = await expenseService.getById(cmd.expenseId);
       if (!exp || exp.userId !== user.id) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           `❌ No encontré el gasto ${cmd.expenseId}.`
         );
         break;
@@ -1473,8 +1361,7 @@ async function handleBotCommand(
         cmd.subcategoria ?? null
       );
       if (!ok) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "❌ No pude actualizar la clasificación."
         );
         break;
@@ -1493,8 +1380,7 @@ async function handleBotCommand(
           source: "user_correction",
         },
       });
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `✅ Reclasificado a *${cmd.categoria}*` +
           `${cmd.subcategoria ? ` / ${cmd.subcategoria}` : ""}. ` +
           "Lo recordaré."
@@ -1504,8 +1390,7 @@ async function handleBotCommand(
     case "historial": {
       const recent = await learningLog.getRecent(user.id, 10);
       if (recent.length === 0) {
-        await twilioService.sendMessage(
-          phoneNumber,
+        await reply(
           "Aún no tengo historial de aprendizaje tuyo."
         );
         break;
@@ -1517,16 +1402,14 @@ async function handleBotCommand(
             `${e.decision.value} (${e.decision.source})`
         )
         .join("\n");
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         `🧠 *Tu historial reciente*\n\n${lines}\n\n` +
           "Escribe \"olvidar historial\" para borrarlo."
       );
       break;
     }
     case "olvidar_historial_prompt": {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "⚠️ Esto borrará *todo* lo que aprendí de tus " +
         "clasificaciones y no se puede deshacer.\n\n" +
         "Si estás seguro, responde: *olvidar historial confirmar*"
@@ -1535,17 +1418,15 @@ async function handleBotCommand(
     }
     case "olvidar_historial": {
       await learningLog.softDeleteAll(user.id);
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "🗑️ Listo. Borré tu historial de aprendizaje."
       );
       break;
     }
     }
   } catch (error) {
-    logger.error("Error handling bot command:", error);
-    await twilioService.sendMessage(
-      phoneNumber,
+    logger.error("Error handling bot command", errorLogFields(error));
+    await reply(
       "❌ Error al procesar el comando. Intenta de nuevo."
     );
   }
@@ -1555,21 +1436,19 @@ async function handleBotCommand(
  * Handle account commands (usar cuenta / cuenta actual / cuenta principal)
  * @param {UserData} user - User data
  * @param {Account} account - Currently active account
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {object} cmd - Parsed account command
  */
 async function handleAccountCommand(
   user: UserData,
   account: Account,
-  phoneNumber: string,
+  reply: Reply,
   cmd: { kind: "use" | "current" | "primary"; nombre?: string }
 ): Promise<void> {
-  const twilioService = new TwilioService();
   const accountService = new AccountService();
 
   if (cmd.kind === "current") {
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       `💳 *Cuenta activa:* ${account.nombre}\n` +
         `💱 Moneda: ${account.moneda}\n` +
         `💰 Saldo: ${account.moneda} ${account.saldo.toFixed(2)}`
@@ -1578,10 +1457,12 @@ async function handleAccountCommand(
   }
 
   if (cmd.kind === "primary") {
-    await accountService.clearSessionAccount(user.id);
+    if (!await accountService.clearSessionAccount(user.id)) {
+      await reply("No pude restablecer la cuenta. Escribe *cuenta actual* para revisarla.");
+      return;
+    }
     const primary = await accountService.getPrimary(user.id);
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       primary ?
         `✅ Volviste a tu cuenta principal: *${primary.nombre}*` :
         "✅ Sesión de cuenta restablecida a la principal."
@@ -1596,19 +1477,20 @@ async function handleAccountCommand(
   if (!target) {
     const all = await accountService.listByUser(user.id);
     const names = all.map((a) => `• ${a.nombre}`).join("\n");
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       `❌ No encontré la cuenta "${cmd.nombre}".\n\n` +
         `Tus cuentas:\n${names}`
     );
     return;
   }
 
-  await accountService.setSessionAccount(user.id, target.id);
-  await twilioService.sendMessage(
-    phoneNumber,
+  if (!await accountService.setSessionAccount(user.id, target.id)) {
+    await reply("No pude cambiar de cuenta. Comprueba *cuenta actual* antes de registrar.");
+    return;
+  }
+  await reply(
     `✅ Cuenta activa: *${target.nombre}* (${target.moneda}).\n` +
-      "Se mantendrá durante esta conversación. " +
+      "Se mantendrá durante 30 minutos. " +
       "Escribe \"cuenta principal\" para volver."
   );
 }
@@ -1616,11 +1498,10 @@ async function handleAccountCommand(
 /**
  * Handle command messages
  * @param {UserData} user - User data
- * @param {string} phoneNumber - User's phone number
+ * @param {Reply} reply - Responde por el canal de entrada
  * @param {string} command - Command string
  */
-async function handleCommand(user: UserData, phoneNumber: string, command: string): Promise<void> {
-  const twilioService = new TwilioService();
+async function handleCommand(user: UserData, reply: Reply, command: string): Promise<void> {
   const expenseService = new ExpenseService();
 
   switch (command) {
@@ -1631,8 +1512,7 @@ async function handleCommand(user: UserData, phoneNumber: string, command: strin
     const summary = await expenseService.getExpenseSummary(user.id);
 
     if (summary.count === 0) {
-      await twilioService.sendMessage(
-        phoneNumber,
+      await reply(
         "📊 No tienes gastos registrados todavía.\n\n" +
           "Envía un mensaje como:\n" +
           "• \"50 almuerzo\"\n" +
@@ -1669,21 +1549,19 @@ async function handleCommand(user: UserData, phoneNumber: string, command: strin
         `*Por categoría:*\n${categoryList}` +
         cashBlock;
 
-    await twilioService.sendMessage(phoneNumber, message);
+    await reply(message);
     break;
   }
 
   case "inicio": {
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       buildOnboarding(user.name)
     );
     break;
   }
 
   default: {
-    await twilioService.sendMessage(
-      phoneNumber,
+    await reply(
       "❌ Comando no reconocido. Escribe \"ayuda\" para ver los comandos disponibles."
     );
   }
@@ -1707,6 +1585,55 @@ function isAlreadyExists(e: unknown): boolean {
   );
 }
 
+export const metaWebhook = onRequest(
+  {
+    secrets: metaEnabled ? [META_APP_SECRET, META_VERIFY_TOKEN] : [],
+    maxInstances: 50,
+    memory: "256MiB",
+    timeoutSeconds: 20,
+  },
+  async (req, res) => {
+    const phoneId = process.env.META_PHONE_NUMBER_ID;
+    if (!metaEnabled || !phoneId || !/^\d+$/.test(phoneId)) {
+      res.sendStatus(503);
+      return;
+    }
+    if (req.method === "GET") {
+      const challenge = metaChallenge(req.query, META_VERIFY_TOKEN.value());
+      if (challenge === null) {
+        res.sendStatus(403);
+        return;
+      }
+      res.status(200).type("text/plain").send(challenge);
+      return;
+    }
+    if (req.method !== "POST") {
+      res.sendStatus(405);
+      return;
+    }
+    if (!validMetaSignature(req.rawBody, req.get("x-hub-signature-256"), META_APP_SECRET.value())) {
+      res.sendStatus(403);
+      return;
+    }
+    try {
+      const items = metaQueueItems(req.body, phoneId);
+      const db = admin.firestore();
+      for (const item of items) {
+        try {
+          await enqueueMetaItem(db, item);
+        } catch (error) {
+          // Un lote puede repetirse tras una escritura parcial.
+          if (!isAlreadyExists(error)) throw error;
+        }
+      }
+      res.sendStatus(200);
+    } catch {
+      logger.error("No se pudo guardar el lote de WhatsApp Cloud API");
+      res.sendStatus(500);
+    }
+  }
+);
+
 /**
  * Twilio WhatsApp webhook. Valida X-Twilio-Signature y encola el mensaje
  * en whatsapp_queue (lo procesa processWhatsAppQueue vía onCreate).
@@ -1714,7 +1641,7 @@ function isAlreadyExists(e: unknown): boolean {
  */
 export const twilioWebhook = onRequest(
   {
-    secrets: [TWILIO_AUTH_TOKEN],
+    secrets: twilioEnabled ? [TWILIO_AUTH_TOKEN] : [],
     // Ingesta liviana (valida firma + 1 create). Más headroom que el
     // global y timeout corto: si tarda, Twilio reintenta (idempotente
     // por MessageSid). Concurrencia default (80) intacta.
@@ -1725,6 +1652,10 @@ export const twilioWebhook = onRequest(
   async (req, res) => {
     if (req.method !== "POST") {
       res.status(405).send("Method Not Allowed");
+      return;
+    }
+    if (!twilioEnabled) {
+      res.sendStatus(503);
       return;
     }
     const authToken = process.env.TWILIO_AUTH_TOKEN;
@@ -1894,9 +1825,8 @@ export const onWhatsAppQueueFailed = onDocumentUpdated(
     logger.error("ALERT whatsapp_queue_failed", {
       event: "whatsapp_queue_failed",
       queueId: event.params.queueId,
-      phoneNumber: after.phoneNumber,
+      provider: after.provider ?? "twilio",
       retryCount: after.retryCount,
-      queueError: after.error ?? "unknown",
     });
   }
 );
@@ -1925,9 +1855,7 @@ export const reprocessPendingQueue = onSchedule(
     // holgado bajo 300s. El resto se drena en la corrida siguiente (2 min).
     timeoutSeconds: 300,
     secrets: [
-      TWILIO_ACCOUNT_SID,
-      TWILIO_AUTH_TOKEN,
-      TWILIO_WHATSAPP_NUMBER,
+      ...channelSecrets,
       ANTHROPIC_API_KEY,
       OPENAI_API_KEY,
       CRON_SECRET,
@@ -1937,32 +1865,36 @@ export const reprocessPendingQueue = onSchedule(
     const db = admin.firestore();
     const now = Date.now();
 
+    // En modo Meta los pendientes antiguos no deben ocupar el cupo del recuperador.
+    const queue = db.collection("whatsapp_queue");
+    const activeQueue = provider === "meta" ? queue.where("provider", "==", "meta") : queue;
+
     // A. processing huérfano → pending
-    const procSnap = await db
-      .collection("whatsapp_queue")
+    const procSnap = await activeQueue
       .where("status", "==", "processing")
       .limit(50)
       .get();
     for (const doc of procSnap.docs) {
       const d = doc.data() as WhatsAppQueueDocument;
+      if (!acceptsQueueItem(d)) continue;
       const ts = d.processedAt?.toMillis() ?? d.createdAt?.toMillis() ?? 0;
       if (now - ts < PROCESSING_ORPHAN_MS) continue;
       await doc.ref.update({ status: "pending" });
       logger.warn("whatsapp_queue: processing huérfano → pending", {
         queueId: doc.id,
-        phoneNumber: d.phoneNumber,
+        provider: d.provider ?? "twilio",
       });
     }
 
     // B/C. pending (cap 10/corrida: cada reproceso es un pipeline caro;
     // el cap acota el timeout y el fan-out de IA, drena en las siguientes).
-    const pendSnap = await db
-      .collection("whatsapp_queue")
+    const pendSnap = await activeQueue
       .where("status", "==", "pending")
       .limit(10)
       .get();
     for (const doc of pendSnap.docs) {
       const d = doc.data() as WhatsAppQueueDocument;
+      if (!acceptsQueueItem(d)) continue;
       const retry = d.retryCount ?? 0;
       const createdMs = d.createdAt?.toMillis() ?? 0;
       // Recién creado: lo está tomando (o lo tomará) el onCreate.
@@ -1971,26 +1903,11 @@ export const reprocessPendingQueue = onSchedule(
         logger.error("ALERT whatsapp_queue_stuck", {
           event: "whatsapp_queue_stuck",
           queueId: doc.id,
-          phoneNumber: d.phoneNumber,
+          provider: d.provider ?? "twilio",
           retryCount: retry,
-          queueError: d.error ?? "unknown",
         });
         continue;
       }
-      // Claim atómico: evita que dos corridas del scheduler (o el onCreate)
-      // tomen el mismo doc. Firestore aborta/reintenta la tx si el doc
-      // cambió entre el read y el commit.
-      const claimed = await db.runTransaction(async (tx) => {
-        const fresh = await tx.get(doc.ref);
-        const fd = fresh.data() as WhatsAppQueueDocument | undefined;
-        if (!fd || fd.status !== "pending") return false;
-        tx.update(doc.ref, {
-          status: "processing",
-          processedAt: Timestamp.now(),
-        });
-        return true;
-      });
-      if (!claimed) continue;
       logger.info("reprocessPendingQueue: reprocesando", {
         queueId: doc.id,
         retry,
@@ -2000,7 +1917,7 @@ export const reprocessPendingQueue = onSchedule(
       } catch (err) {
         logger.error("reprocessPendingQueue: handleQueueDoc lanzó", {
           queueId: doc.id,
-          err,
+          ...errorLogFields(err),
         });
       }
     }

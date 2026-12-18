@@ -58,7 +58,7 @@ export async function checkQuota(userId: string): Promise<QuotaCheck> {
       .doc(`${userId}_${mes}`)
       .get();
     const used = rollSnap.exists ?
-      Number(rollSnap.data()?.totalTokens) || 0 :
+      Math.max(0, (Number(rollSnap.data()?.totalTokens) || 0) - (Number(rollSnap.data()?.nonQuotaTokens) || 0)) :
       0;
 
     return { blocked: used >= limit, resetAt, used, limit };

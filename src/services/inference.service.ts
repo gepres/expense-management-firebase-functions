@@ -11,7 +11,6 @@ import { getFirestore } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import {
   classifyExpense,
-  resolvePaymentMethod as sharedResolvePaymentMethod,
   resolveCurrency as sharedResolveCurrency,
   inferVoucherType as sharedInferVoucherType,
 } from "@gastos/expense-ai";
@@ -19,7 +18,6 @@ import type {
   ClassificationResult,
   ClassifyDeps,
   HistoryEntry,
-  PaymentMethodResolution,
   CurrencyResolution,
 } from "@gastos/expense-ai";
 import { Category, PaymentMethod, LearningLogEntry } from "../types";
@@ -27,12 +25,10 @@ import { LearningLogService } from "./learning-log.service";
 import { AnthropicService } from "./anthropic.service";
 import { TtlCache } from "../utils/ttl-cache";
 
-// Caché por instancia de la taxonomía del usuario (rec. #5 docs/AUDIT.md):
-// `getCategories`/`getPaymentMethods` se llamaban en CADA mensaje releyendo
-// la subcolección completa. TTL corto → consistencia eventual aceptable
-// (un alta en la app tarda ≤ TTL en verse por WhatsApp).
+import { listedMethod } from "./payment-catalog";
+
+// Las categorías admiten caché. Los métodos se leen al resolver cada gasto.
 const categoriesCache = new TtlCache<Category[]>();
-const paymentMethodsCache = new TtlCache<PaymentMethod[]>();
 
 // Re-export desde el paquete: index.ts importa `categoryIdForTerm`;
 // los tests importan `phraseMatches`/`categoryIdForTerm`. El centinela
@@ -102,17 +98,6 @@ export class InferenceService {
     return classifyExpense({ description, llmCategoryHint }, deps);
   }
 
-  // Validación/resolución de método de pago (ROADMAP § B.3). El matching
-  // vive en el paquete; acá solo se cargan los métodos del usuario.
-  async resolvePaymentMethod(
-    userId: string,
-    description: string,
-    explicitHint?: string
-  ): Promise<PaymentMethodResolution> {
-    const methods = await this.getPaymentMethods(userId);
-    return sharedResolvePaymentMethod(description, methods, explicitHint);
-  }
-
   async getCategories(userId: string): Promise<Category[]> {
     const cached = categoriesCache.get(userId);
     if (cached) return cached;
@@ -137,24 +122,9 @@ export class InferenceService {
   }
 
   async getPaymentMethods(userId: string): Promise<PaymentMethod[]> {
-    const cached = paymentMethodsCache.get(userId);
-    if (cached) return cached;
-    try {
-      const snap = await this.db
-        .collection("users")
-        .doc(userId)
-        .collection("payment_methods")
-        .get();
-      const methods: PaymentMethod[] = [];
-      snap.forEach((doc) => {
-        methods.push({ id: doc.id, ...doc.data() } as PaymentMethod);
-      });
-      if (methods.length > 0) paymentMethodsCache.set(userId, methods);
-      return methods;
-    } catch (error) {
-      logger.error("Error getting payment methods:", error);
-      return [];
-    }
+    const snap = await this.db.collection("users").doc(userId).collection("paymentMethods").get();
+    return snap.docs.map((doc) => listedMethod(doc, userId)).filter((m): m is PaymentMethod => m !== null)
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, "es") || a.id.localeCompare(b.id));
   }
 
   // Moneda heredada de la cuenta activa salvo override en texto (§ B.2).

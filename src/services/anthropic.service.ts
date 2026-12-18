@@ -1,3 +1,4 @@
+import { messageUsage, type RouteInfo } from "@gastos/expense-ai";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   buildReceiptExtractionPrompt,
@@ -7,10 +8,12 @@ import {
   isExtractionError,
 } from "@gastos/expense-ai";
 import { AnthropicResponse, ExpenseData, ReceiptExtractionResult } from "../types";
-import { modelParams } from "../config/models";
-import { recordUsage, UsageContext } from "./usage.service";
-import { withRetry, isTransientError, isLowBalanceError } from "../utils/retry";
+import { answerText, claudeOptions } from "../config/models";
+import { run, recordUsage, UsageContext } from "./usage.service";
+import { errorLogFields, isTransientError, isLowBalanceError } from "../utils/retry";
 import * as logger from "firebase-functions/logger";
+
+export { answerText };
 
 // Fecha de hoy (Perú) para el contexto de fechas relativas del prompt.
 function todayLimaISO(): string {
@@ -19,26 +22,15 @@ function todayLimaISO(): string {
   });
 }
 
-/** Forma mínima del `usage` que devuelve la API de mensajes. */
-interface AnthropicUsageLike {
-  input_tokens?: number;
-  output_tokens?: number;
-}
-
-// Registra (best-effort) el consumo de una llamada. Por decisión de
-// producto, todo lo del bot de WhatsApp es consumo de USUARIO (scope
-// "user"); el call site provee el `userId`.
 function track(
-  model: string,
-  usage: AnthropicUsageLike | undefined,
+  routing: RouteInfo,
+  usage: Anthropic.Message["usage"],
   usageCtx: Partial<UsageContext> | undefined,
   feature: string
-): void {
-  void recordUsage({
-    provider: "anthropic",
-    model,
-    inputTokens: usage?.input_tokens ?? 0,
-    outputTokens: usage?.output_tokens ?? 0,
+): Promise<void> {
+  return recordUsage({
+    provider: "anthropic", model: routing.model, routing,
+    ...messageUsage(usage),
     userId: usageCtx?.userId ?? null,
     scope: usageCtx?.scope ?? "user",
     feature: usageCtx?.feature ?? feature,
@@ -54,7 +46,7 @@ function getAnthropicClient(): Anthropic {
   if (!apiKey) {
     throw new Error("Anthropic API key not configured");
   }
-  sharedAnthropic = new Anthropic({ apiKey });
+  sharedAnthropic = new Anthropic({ apiKey, maxRetries: 0 });
   return sharedAnthropic;
 }
 
@@ -65,19 +57,11 @@ export class AnthropicService {
     this.client = getAnthropicClient();
   }
 
-  /**
-   * messages.create con reintento ante errores transitorios (429/5xx/red).
-   * Rec. #2 docs/AUDIT.md. Al agotar reintentos relanza para que el
-   * pipeline deje el item `pending` y lo recupere reprocessPendingQueue.
-   * @param {Anthropic.MessageCreateParamsNonStreaming} params Parámetros.
-   * @param {string} label Etiqueta para los logs de reintento.
-   * @return {Promise<Anthropic.Message>} Respuesta del modelo.
-   */
   private send(
-    params: Anthropic.MessageCreateParamsNonStreaming,
-    label: string
-  ): Promise<Anthropic.Message> {
-    return withRetry(() => this.client.messages.create(params), { label });
+    key: "wa_vision" | "wa_primary" | "wa_helper",
+    params: Omit<Anthropic.MessageCreateParamsNonStreaming, "model">
+  ) {
+    return run(key, (model) => this.client.messages.create({ ...params, ...claudeOptions(model) }));
   }
 
   async extractReceiptData(
@@ -88,13 +72,12 @@ export class AnthropicService {
     try {
       // Prompt + parsing del paquete compartido @gastos/expense-ai
       // (single source of truth, mismo que gastos-backend web).
-      const mp = modelParams("vision");
-      const response = await this.send({
+      const { value: response, info } = await this.send("wa_vision", {
         // Comprobante (vision) → tier "vision" (aislado de "primary" para
         // poder bajar SOLO el OCR a Haiku vía ANTHROPIC_MODEL_VISION).
-        // modelParams resuelve modelo + thinking/effort desde env.
-        ...mp,
-        max_tokens: 1024,
+
+
+        max_tokens: 2048,
         messages: [{
           role: "user",
           content: [
@@ -112,23 +95,22 @@ export class AnthropicService {
             },
           ],
         }],
-      }, "anthropic.extractReceiptData");
+      });
 
-      track(mp.model, response.usage, usageCtx, "whatsapp_receipt_ocr");
+      await track(info, response.usage, usageCtx, "whatsapp_receipt_ocr");
 
-      const content = response.content[0];
-      if (content.type !== "text") {
+      const content = answerText(response.content);
+      if (!content) {
         throw new Error("Unexpected response type from Anthropic");
       }
-      logger.info("Anthropic image extraction response:", content.text.trim());
 
-      const parsed = parseReceipt(content.text);
+      const parsed = parseReceipt(content);
       if (!parsed) {
         logger.error("No se pudo parsear la respuesta del comprobante");
         return null;
       }
       if (isExtractionError(parsed)) {
-        logger.warn("Could not extract receipt data:", parsed.error);
+        logger.warn("Could not extract receipt data");
         return null;
       }
 
@@ -151,13 +133,7 @@ export class AnthropicService {
       // Saldo bajo → propaga: el caller responde con mensaje de admin y
       // marca el item `failed` (dispara la alerta whatsapp_queue_failed).
       if (isLowBalanceError(error)) throw error;
-      logger.error("Error extracting receipt data with Anthropic:", error);
-      if (error instanceof Error) {
-        logger.error("Error details:", {
-          message: error.message,
-          stack: error.stack,
-        });
-      }
+      logger.error("Error extracting receipt data with Anthropic", errorLogFields(error));
       return null;
     }
   }
@@ -171,28 +147,26 @@ export class AnthropicService {
       // (single source of truth, mismo flujo que voz/web en gastos-backend).
       const prompt = buildVoiceExpensePrompt(message, todayLimaISO());
 
-      const mp = modelParams("primary");
-      const response = await this.send({
+      const { value: response, info } = await this.send("wa_primary", {
         // Parse principal de texto → tier "primary".
-        ...mp,
-        max_tokens: 1024,
+
+        max_tokens: 2048,
         messages: [{
           role: "user",
           content: prompt,
         }],
-      }, "anthropic.parseExpenseMessage");
+      });
 
-      track(mp.model, response.usage, usageCtx, "whatsapp_expense_parse");
+      await track(info, response.usage, usageCtx, "whatsapp_expense_parse");
 
-      const content = response.content[0];
-      if (content.type !== "text") {
+      const content = answerText(response.content);
+      if (!content) {
         throw new Error("Unexpected response type from Anthropic");
       }
 
-      const rawResponse = content.text.trim();
-      logger.info("Anthropic raw response:", rawResponse);
+      const rawResponse = content;
 
-      const parsed = parseVoice(content.text);
+      const parsed = parseVoice(content);
       if (!parsed) {
         return {
           success: false,
@@ -217,6 +191,7 @@ export class AnthropicService {
         categoria: parsed.categoria,
         descripcion: parsed.descripcion,
         fecha: parsed.fecha ?? todayLimaISO(),
+        ...(parsed.hora ? { horaDictada: parsed.hora } : {}),
         metodoPago: parsed.metodoPago ?? "",
         moneda: parsed.moneda,
         subcategoria: parsed.subcategoria,
@@ -235,7 +210,7 @@ export class AnthropicService {
       if (isTransientError(error)) throw error;
       // Saldo bajo → propaga: ver nota en extractReceiptData.
       if (isLowBalanceError(error)) throw error;
-      logger.error("Error parsing expense with Anthropic:", error);
+      logger.error("Error parsing expense with Anthropic", errorLogFields(error));
       return {
         success: false,
         error: error instanceof Error ? error.message : "Error desconocido al procesar el mensaje",
@@ -273,24 +248,20 @@ export class AnthropicService {
         "temporal, responde {\"fecha\": null}. SOLO el JSON.";
 
       // Helper acotado (fallback de regex, devuelve un valor de lista) →
-      // tier "helper". modelParams omite output_config.effort si el modelo
-      // resuelto no lo soporta (p.ej. Haiku → 400). Ver src/config/models.ts.
-      const mp = modelParams("helper");
-      const response = await this.send(
-        { ...mp, max_tokens: 128, messages: [{ role: "user", content: prompt }] },
-        "anthropic.parseRelativeDate"
-      );
+      // Clasificación auxiliar con esfuerzo bajo.
+      const { value: response, info } = await this.send("wa_helper",
+        { max_tokens: 512, messages: [{ role: "user", content: prompt }] });
 
-      track(mp.model, response.usage, usageCtx, "whatsapp_date_parse");
+      await track(info, response.usage, usageCtx, "whatsapp_date_parse");
 
-      const content = response.content[0];
-      if (content.type !== "text") return null;
-      const parsed = JSON.parse(this.extractJson(content.text.trim()));
+      const content = answerText(response.content);
+      if (!content) return null;
+      const parsed = JSON.parse(this.extractJson(content));
       if (!parsed.fecha || typeof parsed.fecha !== "string") return null;
       if (!/^\d{4}-\d{2}-\d{2}$/.test(parsed.fecha)) return null;
       return parsed.fecha;
     } catch (error) {
-      logger.error("Error parsing relative date with LLM:", error);
+      logger.error("Error parsing relative date with LLM", errorLogFields(error));
       return null;
     }
   }
@@ -315,23 +286,20 @@ export class AnthropicService {
         "confianza razonable. SOLO el JSON.";
 
       // Helper acotado → tier "helper".
-      const mp = modelParams("helper");
-      const response = await this.send(
-        { ...mp, max_tokens: 128, messages: [{ role: "user", content: prompt }] },
-        "anthropic.classifyAgainstTaxonomy"
-      );
+      const { value: response, info } = await this.send("wa_helper",
+        { max_tokens: 512, messages: [{ role: "user", content: prompt }] });
 
-      track(mp.model, response.usage, usageCtx, "whatsapp_category_classify");
+      await track(info, response.usage, usageCtx, "whatsapp_category_classify");
 
-      const content = response.content[0];
-      if (content.type !== "text") return null;
-      const parsed = JSON.parse(this.extractJson(content.text.trim()));
+      const content = answerText(response.content);
+      if (!content) return null;
+      const parsed = JSON.parse(this.extractJson(content));
       if (!parsed.categoria || typeof parsed.categoria !== "string") {
         return null;
       }
       return candidates.includes(parsed.categoria) ? parsed.categoria : null;
     } catch (error) {
-      logger.error("Error classifying against taxonomy:", error);
+      logger.error("Error classifying against taxonomy", errorLogFields(error));
       return null;
     }
   }
@@ -354,26 +322,23 @@ export class AnthropicService {
         "confianza. SOLO el JSON.";
 
       // Helper acotado → tier "helper".
-      const mp = modelParams("helper");
-      const response = await this.send(
-        { ...mp, max_tokens: 128, messages: [{ role: "user", content: prompt }] },
-        "anthropic.disambiguatePaymentMethod"
-      );
+      const { value: response, info } = await this.send("wa_helper",
+        { max_tokens: 512, messages: [{ role: "user", content: prompt }] });
 
-      track(
-        mp.model,
+      await track(
+        info,
         response.usage,
         usageCtx,
         "whatsapp_payment_disambiguation"
       );
 
-      const content = response.content[0];
-      if (content.type !== "text") return null;
-      const parsed = JSON.parse(this.extractJson(content.text.trim()));
+      const content = answerText(response.content);
+      if (!content) return null;
+      const parsed = JSON.parse(this.extractJson(content));
       if (!parsed.match || typeof parsed.match !== "string") return null;
       return candidates.includes(parsed.match) ? parsed.match : null;
     } catch (error) {
-      logger.error("Error disambiguating payment method:", error);
+      logger.error("Error disambiguating payment method", errorLogFields(error));
       return null;
     }
   }

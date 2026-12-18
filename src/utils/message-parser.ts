@@ -1,3 +1,4 @@
+import { readInput, readWhen } from "./gastos-input";
 import {
   TwilioWebhookBody,
   BotCommand,
@@ -41,7 +42,7 @@ export class MessageParser {
 
   static hasMedia(body: TwilioWebhookBody): boolean {
     const numMedia = parseInt(body.NumMedia || "0", 10);
-    return numMedia > 0 && !!body.MediaUrl0;
+    return numMedia > 0 && !!(body.MediaUrl0 || body.MetaMediaId);
   }
 
   static extractMessageText(body: string): string {
@@ -134,57 +135,7 @@ export class MessageParser {
   // no hay fecha explícita — el caller usa la fecha del mensaje como
   // fallback. Solo regex; frases relativas complejas las cubre el LLM.
   static parseDateFromText(text: string): Date | null {
-    const norm = MessageParser.normalizeForMatching(text);
-    const now = new Date();
-    const atMessageTime = (d: Date): Date => {
-      d.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), 0);
-      return d;
-    };
-
-    if (/\bhoy\b/.test(norm)) return atMessageTime(new Date());
-    if (/\bayer\b/.test(norm) && !/\bantes de ayer\b/.test(norm)) {
-      const d = new Date();
-      d.setDate(d.getDate() - 1);
-      return atMessageTime(d);
-    }
-    if (/\banteayer\b|\bantes de ayer\b/.test(norm)) {
-      const d = new Date();
-      d.setDate(d.getDate() - 2);
-      return atMessageTime(d);
-    }
-
-    const iso = norm.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
-    if (iso) {
-      const d = new Date(+iso[1], +iso[2] - 1, +iso[3]);
-      return isNaN(d.getTime()) ? null : atMessageTime(d);
-    }
-
-    const dmy = norm.match(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b/);
-    if (dmy) {
-      const d = new Date(+dmy[3], +dmy[2] - 1, +dmy[1]);
-      return isNaN(d.getTime()) ? null : atMessageTime(d);
-    }
-
-    const meses: Record<string, number> = {
-      enero: 0, febrero: 1, marzo: 2, abril: 3, mayo: 4, junio: 5,
-      julio: 6, agosto: 7, septiembre: 8, setiembre: 8, octubre: 9,
-      noviembre: 10, diciembre: 11,
-    };
-    const mesesAlt = Object.keys(meses).join("|");
-    const elNde = norm.match(
-      new RegExp(`\\bel (\\d{1,2}) de (${mesesAlt})\\b`)
-    );
-    if (elNde) {
-      const day = +elNde[1];
-      const month = meses[elNde[2]];
-      const d = new Date(now.getFullYear(), month, day);
-      if (d.getTime() > now.getTime()) {
-        d.setFullYear(now.getFullYear() - 1);
-      }
-      return isNaN(d.getTime()) ? null : atMessageTime(d);
-    }
-
-    return null;
+    return readWhen(text).date;
   }
 
   // Comandos de bot con argumentos (ROADMAP § F.5 + § C.6 + § G.5).
@@ -462,28 +413,9 @@ export class MessageParser {
     return new RegExp(`\\b(${cues.join("|")})\\b`).test(n);
   }
 
-  static parseExpenseFromText(text: string): {
-    amount: number;
-    description: string;
-  } | null {
-    const patterns = [
-      /(?:gast[eé]|pagu[eé])\s+(\d+(?:\.\d{1,2})?)\s+(?:soles?\s+)?(?:en\s+)?(.+)/i,
-      /(\d+(?:\.\d{1,2})?)\s+(?:soles?\s+)?(?:en\s+)?(.+)/i,
-    ];
-
-    for (const pattern of patterns) {
-      const match = text.match(pattern);
-      if (match) {
-        const amount = parseFloat(match[1]);
-        const description = match[2].trim();
-
-        if (!isNaN(amount) && amount > 0 && description) {
-          return { amount, description };
-        }
-      }
-    }
-
-    return null;
+  static parseExpenseFromText(text: string): { amount: number; description: string } | null {
+    const { amount, description, invalid } = readInput(text);
+    return !invalid && amount > 0 && description ? { amount, description } : null;
   }
 
   static parseAmount(text: string): number | null {

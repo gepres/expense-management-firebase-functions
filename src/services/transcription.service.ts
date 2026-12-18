@@ -1,12 +1,14 @@
+import { audioUsage } from "@gastos/expense-ai";
+import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import * as logger from "firebase-functions/logger";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { audioExtensionFor } from "../utils/media-types";
-import { transcribeModel } from "../config/models";
-import { recordUsage, UsageContext } from "./usage.service";
-import { withRetry, isTransientError } from "../utils/retry";
+import { transcriptionOptions } from "../config/models";
+import { recordUsage, run, UsageContext } from "./usage.service";
+import { errorLogFields, isTransientError } from "../utils/retry";
 
 // Cliente SDK compartido por instancia (rec. #5 docs/AUDIT.md). Lazy: la
 // API key (secret) recién está en env en runtime.
@@ -17,7 +19,7 @@ function getOpenAIClient(): OpenAI {
   if (!apiKey) {
     throw new Error("OpenAI API key not configured");
   }
-  sharedOpenAI = new OpenAI({ apiKey });
+  sharedOpenAI = new OpenAI({ apiKey, maxRetries: 0 });
   return sharedOpenAI;
 }
 
@@ -38,53 +40,36 @@ export class TranscriptionService {
     try {
       // Create temporary file
       const extension = this.getExtensionFromMimeType(mimeType);
-      tempFilePath = path.join(os.tmpdir(), `audio_${Date.now()}.${extension}`);
+      tempFilePath = path.join(os.tmpdir(), `audio_${randomUUID()}.${extension}`);
 
       // Write buffer to temporary file
       fs.writeFileSync(tempFilePath, audioBuffer);
 
-      logger.info(`Transcribing audio file: ${tempFilePath}`);
+      logger.info("Transcribing audio file");
 
-      // Transcribe using Whisper. Reintento ante 429/5xx/red (rec. #2
-      // docs/AUDIT.md); cada intento abre un stream nuevo (no reusable).
+      // Cada reintento abre un stream nuevo para el mismo archivo.
       const tmpPath = tempFilePath;
-      const transcription = await withRetry(
-        () =>
-          this.client.audio.transcriptions.create({
-            file: fs.createReadStream(tmpPath),
-            // Modelo por env (default gpt-4o-mini-transcribe). Ver
-            // src/config/models.ts § OpenAI.
-            model: transcribeModel(),
-            language: "es", // Spanish
-          }),
-        { label: "openai.transcribeAudio" }
+      const { value: transcription, info } = await run("wa_transcribe", (model) =>
+        this.client.audio.transcriptions.create({
+          file: fs.createReadStream(tmpPath),
+          ...transcriptionOptions(model),
+        })
       );
 
-      logger.info("Transcription successful:", transcription.text);
-
-      // La API no devuelve duración; estimación gruesa por tamaño del
-      // buffer (audio WhatsApp ≈ Opus ~24 kbps ≈ 3000 bytes/s). Solo para
-      // estimar costo (best-effort), clamp a 10 min.
-      const estSeconds = Math.min(
-        600,
-        Math.max(1, Math.round(audioBuffer.length / 3000))
-      );
-      void recordUsage({
-        provider: "openai",
-        model: transcribeModel(),
-        units: estSeconds,
-        unitType: "audio_seconds",
+      await recordUsage({
+        provider: "openai", model: info.model, routing: info,
+        ...audioUsage(transcription, audioBuffer.length),
         userId: usageCtx?.userId ?? null,
         scope: usageCtx?.scope ?? "user",
         feature: usageCtx?.feature ?? "whatsapp_voice_transcription",
       });
 
-      return transcription.text;
+      return transcription.text.trim() || null;
     } catch (error) {
       // Transitorio → propaga (el pipeline lo deja `pending` y reintenta);
       // el `finally` igual limpia el tmpfile.
       if (isTransientError(error)) throw error;
-      logger.error("Error transcribing audio:", error);
+      logger.error("Error transcribing audio", errorLogFields(error));
       return null;
     } finally {
       // Clean up temporary file
@@ -92,7 +77,7 @@ export class TranscriptionService {
         try {
           fs.unlinkSync(tempFilePath);
         } catch (cleanupError) {
-          logger.warn("Failed to cleanup temp file:", cleanupError);
+          logger.warn("Failed to cleanup temp file", errorLogFields(cleanupError));
         }
       }
     }
