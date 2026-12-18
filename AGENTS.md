@@ -13,6 +13,11 @@ cambiar código.
    el PR con `link_repo` y escribe en el avance el SHA y las revisiones publicadas.
 3. **Publica solo lo que cambió:** `firebase deploy --only functions:<nombre>` desde un
    checkout limpio del SHA. No dejes carpetas temporales de despliegue dentro del repositorio.
+   En Windows, haz el checkout con `core.autocrlf=false`: con CRLF el lint del predeploy falla.
+   **Mientras GIYC-16 siga abierta**, la configuración no secreta de producción vive solo
+   en la `.env` local, que no está versionada. Cópiala al checkout limpio y comprueba que
+   tenga `WHATSAPP_PROVIDER=meta` y `META_PHONE_NUMBER_ID`. Sin ellas `metaWebhook` se
+   publica desactivado y el bot deja de responder.
 4. **Secretos** en Secret Manager (`defineSecret`). Lo que no es secreto va en `.env.example`
    documentado.
 5. **Biblioteca de IA:** `@gastos/expense-ai` se instala desde `vendor/*.tgz`. Al cambiarla,
