@@ -82,6 +82,8 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
     userId: UID_OK,
     name: "Principal",
     isDefault: true,
+    // `saveExpense` revalida la cuenta en la transacción y exige status active.
+    status: "active",
     currency: "PEN",
     bankBalance: 800,
     cashBalance: 200,
