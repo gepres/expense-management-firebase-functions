@@ -97,6 +97,7 @@ function acceptsQueueItem(item: WhatsAppQueueDocument): boolean {
 const META_VERIFY_TOKEN = defineSecret("META_VERIFY_TOKEN");
 const META_APP_SECRET = defineSecret("META_APP_SECRET");
 const META_ACCESS_TOKEN = defineSecret("META_ACCESS_TOKEN");
+const META_PHONE_NUMBER_ID = defineSecret("META_PHONE_NUMBER_ID");
 const TWILIO_ACCOUNT_SID = defineSecret("TWILIO_ACCOUNT_SID");
 const TWILIO_AUTH_TOKEN = defineSecret("TWILIO_AUTH_TOKEN");
 const TWILIO_WHATSAPP_NUMBER = defineSecret("TWILIO_WHATSAPP_NUMBER");
@@ -108,7 +109,7 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 // los registros. Ver `services/balance-projector.service.ts` y `balance-sweep.ts`.
 const CRON_SECRET = defineSecret("CRON_SECRET");
 const channelSecrets = [
-  ...(metaEnabled ? [META_ACCESS_TOKEN] : []),
+  ...(metaEnabled ? [META_ACCESS_TOKEN, META_PHONE_NUMBER_ID] : []),
   ...(twilioEnabled ? [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_NUMBER] : []),
 ];
 
@@ -1588,7 +1589,7 @@ function isAlreadyExists(e: unknown): boolean {
 
 export const metaWebhook = onRequest(
   {
-    secrets: metaEnabled ? [META_APP_SECRET, META_VERIFY_TOKEN] : [],
+    secrets: metaEnabled ? [META_APP_SECRET, META_VERIFY_TOKEN, META_PHONE_NUMBER_ID] : [],
     maxInstances: 50,
     memory: "256MiB",
     timeoutSeconds: 20,
