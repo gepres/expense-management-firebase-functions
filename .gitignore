@@ -2,6 +2,8 @@
 lib/
 *.js
 *.js.map
+# La configuración de ESLint sí se versiona: sin ella el lint de CI falla (GIYC-6).
+!.eslintrc.js
 
 # TypeScript cache
 *.tsbuildinfo
