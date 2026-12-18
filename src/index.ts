@@ -48,6 +48,7 @@ import { catalogPayment, methodList, unavailable } from "./services/payment-cata
 import { localStamp, mergeReceipt, movementIntent, normalize, readInput, readWhen } from "./utils/gastos-input";
 import { TranscriptionService } from "./services/transcription.service";
 import { triggerBalanceProjection } from "./services/balance-projector.service";
+import { firestorePending, httpProjection, sweepPendingBalances } from "./services/balance-sweep";
 import {
   buildHelpMenu,
   buildHelpTopic,
@@ -101,10 +102,10 @@ const TWILIO_AUTH_TOKEN = defineSecret("TWILIO_AUTH_TOKEN");
 const TWILIO_WHATSAPP_NUMBER = defineSecret("TWILIO_WHATSAPP_NUMBER");
 const ANTHROPIC_API_KEY = defineSecret("ANTHROPIC_API_KEY");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
-// Secret usado por `triggerBalanceProjection` para autenticar contra el
-// endpoint del backend que dispara el proyector de saldo. Opcional: si no
-// está seteado, el helper hace no-op silencioso y el cron de GitHub Actions
-// (cada 5 min) sigue cubriendo. Ver `services/balance-projector.service.ts`.
+// Secret usado por `triggerBalanceProjection` y `balanceProjectionSweep` para
+// autenticar contra el endpoint del backend que dispara el proyector de saldo.
+// Si falta, el disparo inmediato hace no-op y el barrido falla con error en
+// los registros. Ver `services/balance-projector.service.ts` y `balance-sweep.ts`.
 const CRON_SECRET = defineSecret("CRON_SECRET");
 const channelSecrets = [
   ...(metaEnabled ? [META_ACCESS_TOKEN] : []),
@@ -1920,6 +1921,49 @@ export const reprocessPendingQueue = onSchedule(
           ...errorLogFields(err),
         });
       }
+    }
+  }
+);
+
+// Respaldo del débito de saldo (GIYC-2). Si falla el disparo inmediato de
+// `triggerBalanceProjection`, el gasto queda con `balanceApplied: false`.
+// Cada 5 minutos se comprueba si hay pendientes y solo entonces se llama a la
+// API, que aplica el débito de forma idempotente. Sustituye al cron de GitHub
+// Actions del backend (desactivado por inactividad desde agosto de 2026).
+export const balanceProjectionSweep = onSchedule(
+  {
+    schedule: "every 5 minutes",
+    timeZone: "America/Lima",
+    timeoutSeconds: 120,
+    retryCount: 0,
+    secrets: [CRON_SECRET],
+  },
+  async () => {
+    const baseUrl = process.env.BACKEND_BASE_URL;
+    const secret = process.env.CRON_SECRET;
+    if (!baseUrl || !secret) {
+      logger.error("balance_sweep_misconfigured", { hasBaseUrl: Boolean(baseUrl), hasSecret: Boolean(secret) });
+      throw new Error("balanceProjectionSweep requiere BACKEND_BASE_URL y CRON_SECRET");
+    }
+    const result = await sweepPendingBalances({
+      readPending: firestorePending(admin.firestore()),
+      runProjection: httpProjection(baseUrl, secret),
+      now: Date.now,
+    });
+    if (result.errors > 0) logger.warn("balance_sweep_errors", { errors: result.errors });
+    switch (result.outcome) {
+    case "idle":
+      logger.debug("balance_sweep_idle");
+      return;
+    case "applied":
+      logger.info("balance_sweep_applied", result);
+      return;
+    case "stuck":
+      logger.error("balance_projection_stuck", result);
+      return;
+    case "failed":
+      logger.error("balance_sweep_failed", result);
+      throw new Error("balance-run falló: " + result.reason);
     }
   }
 );

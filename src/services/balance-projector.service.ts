@@ -1,13 +1,13 @@
 /**
  * Trigger fire-and-forget para que el backend (gastos-backend) debite el
- * sub-saldo del expense recién creado de inmediato, sin esperar al cron
- * de GitHub Actions (cada 5 min, hasta ~15 min en peor caso).
+ * sub-saldo del expense recién creado de inmediato, sin esperar al barrido
+ * periódico `balanceProjectionSweep` (cada 5 min, ver `balance-sweep.ts`).
  *
  * Contrato (Opción A — desacople intacto): el bot escribe el expense con
  * `balanceApplied: false` y NO toca saldo. Este helper SOLO le pide al
  * backend que corra el proyector ahora; el backend sigue siendo el dueño
- * único del ledger. Si la llamada falla (timeout, 4xx/5xx, red), el cron
- * de GitHub Actions lo recoge igual a los ≤5 min.
+ * único del ledger. Si la llamada falla (timeout, 4xx/5xx, red), el
+ * barrido lo recoge a los ≤5 min.
  *
  * Fire-and-forget: no se `await`-ea, no propaga errores, no bloquea el
  * mensaje de confirmación al usuario. Timeout corto (3s) para no acumular
@@ -15,7 +15,7 @@
  *
  * Requiere `BACKEND_BASE_URL` (no-secret, .env, ej. https://x.vercel.app/api)
  * y `CRON_SECRET` (secret, defineSecret en index.ts). Sin AMBOS, no-op
- * silencioso — el cron sigue siendo la red de seguridad.
+ * silencioso — el barrido sigue siendo la red de seguridad.
  */
 
 import * as logger from "firebase-functions/logger";
