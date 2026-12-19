@@ -57,7 +57,7 @@ export function localStamp(value: string) {
   const d = new Date(new Date(value).getTime() - limaOffset);
   const pad = (v: number) => String(v).padStart(2, "0");
   return pad(d.getUTCDate()) + "/" + pad(d.getUTCMonth() + 1) + "/" + d.getUTCFullYear() +
-    " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + " (Lima)";
+    " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + " (Perú)";
 }
 
 export const normalize = (s: string) =>

@@ -96,7 +96,7 @@ test("la vista previa conserva datos, advertencias y nombres en lugar de identif
   }, {
     account: "Sueldo", ...labelsFor(categories, "alimentacion", "calle"), merchant: "Puesto", warnings: ["Revisar"],
   }, "Plin");
-  for (const label of ["Sueldo", "PEN 8.00", "Anticucho", "17/12/2026 22:19 (Lima)", "Alimentos",
+  for (const label of ["Sueldo", "PEN 8.00", "Anticucho", "17/12/2026 22:19 (Perú)", "Alimentos",
     "Comida callejera", "Plin (banco)", "Puesto", "⚠️ Revisar"]) assert.ok(preview.includes(label));
   assert.ok(!preview.includes("alimentacion"));
 });
