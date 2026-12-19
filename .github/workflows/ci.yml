@@ -60,4 +60,9 @@ jobs:
           ANTHROPIC_API_KEY=sk-ant-dummy
           OPENAI_API_KEY=sk-dummy
           EOF
+      # El emulador también carga el archivo del proyecto. No llamar a la API real.
+      - name: Aislar configuración de emuladores
+        run: |
+          printf 'WHATSAPP_PROVIDER=twilio\nBACKEND_BASE_URL=\nWEBAPP_URL=http://localhost:5173\n' > .env.local
+          printf 'CRON_SECRET=demo-local\n' >> .secret.local
       - run: npm run smoke

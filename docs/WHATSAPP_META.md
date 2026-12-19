@@ -6,6 +6,15 @@ Los modelos se administran desde Consumo IA. Los dos procesadores y la API usan 
 
 El mensaje de alta admite el saludo preparado o el comando anterior. Solo queda la huella del código en la cola. Al desconectar desde la web, la API puede encolar una despedida dentro de las 24 horas del último contacto. Se omite si el número vuelve a vincularse, si la cuenta se elimina o si vence la ventana de atención. Una respuesta aceptada por Meta no acredita que el mensaje se entregó.
 
+## Configuración desde Git · GIYC-16
+
+Firebase carga `.env.expense-app-gepres` al preparar el despliegue para este proyecto. Contiene el proveedor Meta, las dos URL y la zona horaria. Para un checkout limpio no se necesita copiar la configuración local.
+
+- Mantén `META_PHONE_NUMBER_ID` en Secret Manager. El receptor y ambos procesadores lo necesitan. El token de envío solo se vincula a los procesadores. No registres el valor en Git ni en los logs.
+- Antes del primer despliegue, confirma que el secreto está habilitado. Retira la clave de los archivos .env anteriores para evitar que Firebase reciba simultáneamente un parámetro normal y uno secreto. Los modelos se administran en Consumo IA.
+- Publica solo las tres funciones afectadas desde el commit aprobado. Comprueba el proveedor, las referencias de los secretos y las revisiones, sin imprimir valores. El cambio no se activa por integrar el PR.
+- Para el emulador usa un proyecto demo, `.env.local` con el proveedor de pruebas y `BACKEND_BASE_URL=` vacío. Los valores ficticios de prueba van en `.secret.local`. El smoke de CI selecciona Twilio local y no necesita acceso a Meta.
+
 ## Historial de la migración
 
 # Bot de Gastos con WhatsApp Cloud API
