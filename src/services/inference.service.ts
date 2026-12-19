@@ -25,6 +25,7 @@ import { LearningLogService } from "./learning-log.service";
 import { AnthropicService } from "./anthropic.service";
 import { TtlCache } from "../utils/ttl-cache";
 
+import { categoryFrom } from "./classification-menu";
 import { listedMethod } from "./payment-catalog";
 
 // Las categorías admiten caché. Los métodos se leen al resolver cada gasto.
@@ -70,10 +71,11 @@ export class InferenceService {
   async classify(
     userId: string,
     description: string,
-    llmCategoryHint?: string
+    llmCategoryHint?: string,
+    categories?: Category[]
   ): Promise<ClassificationResult> {
     const deps: ClassifyDeps = {
-      getCategories: () => this.getCategories(userId),
+      getCategories: async () => categories ?? this.getCategories(userId),
       getHistory: async (normalized) => {
         const history = await this.learningLog.queryRelevant(
           userId,
@@ -109,7 +111,8 @@ export class InferenceService {
         .get();
       const categories: Category[] = [];
       snap.forEach((doc) => {
-        categories.push({ id: doc.id, ...doc.data() } as Category);
+        const category = categoryFrom(doc, userId);
+        if (category) categories.push(category);
       });
       // No cachear `[]`: distingue "sin categorías" de un fallo de lectura
       // y deja que el siguiente mensaje reintente.

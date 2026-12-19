@@ -56,9 +56,9 @@ export const HELP_TOPICS: Record<HelpTopicKey, HelpTopic> = {
       "🎤 *Audio*\n" +
       "Manda una nota de voz: \"Gasté 25 soles en " +
       "almuerzo\". Te muestro lo que entendí antes de guardar.\n\n" +
-      "Detecto solo: categoría, método de pago, moneda y " +
-      "fecha. Si algo queda dudoso lo marco y te aviso " +
-      "(escribe *ayuda pendientes*).\n\n" +
+      "Si escribes el concepto en la foto, usaré tu comentario. Si solo indicas el pago, leeré el comprobante.\n" +
+      "Antes de confirmar, pulsa *Cambiar categoría* para elegir categoría y subcategoría. " +
+      "También puedes escribir *cambiar categoría*.\n\n" +
       "✏️ *¿Te equivocaste?*\n" +
       "• *borrar último* — borra tu último gasto\n" +
       "• *corregir monto 60* — corrige el monto del último\n" +

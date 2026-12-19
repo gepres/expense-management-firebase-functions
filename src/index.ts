@@ -42,6 +42,7 @@ import {
 import { LearningLogService } from "./services/learning-log.service";
 import { OnboardingService } from "./services/onboarding.service";
 import { ChatActionService } from "./services/chat-action.service";
+import { alternativeFor, labelsFor, previewExpense, receiptDescription, searchWords } from "./utils/expense-review";
 import { handleGastosCommand, invalidAmount, paymentPreference, proposeMovement } from "./services/gastos-chat";
 import { Reply, menuChoices } from "./utils/bot-buttons";
 import { catalogPayment, methodList, unavailable } from "./services/payment-catalog";
@@ -460,7 +461,8 @@ async function processImageMessage(
       description: merged.description, amount: merged.amount,
       successTitle: "Gasto por imagen", warning: merged.conflict,
       explicitCurrency: merged.currency, paymentHint: merged.payment,
-      categoryHint: extractionResult.categoria || undefined,
+      classificationText: merged.classificationText,
+      categoryHint: merged.comment ? undefined : extractionResult.categoria || undefined,
       fechaExplicitISO: merged.date,
       comercio: extractionResult.comercio,
     });
@@ -790,6 +792,7 @@ interface FinalizeArgs {
   explicitCurrency?: string;
   paymentHint?: string;
   categoryHint?: string;
+  classificationText?: string;
   fechaExplicitISO?: string;
   comercio?: string;
 }
@@ -840,11 +843,12 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     }
   }
 
+  const categories = await inferenceService.getCategories(user.id);
+  const classificationText = searchWords(args.classificationText ?? matchText);
   const classification = await inferenceService.classify(
-    user.id,
-    matchText,
-    args.categoryHint
+    user.id, classificationText, args.categoryHint, categories
   );
+  const labels = labelsFor(categories, classification.categoria, classification.subcategoria);
   const methods = await inferenceService.getPaymentMethods(user.id);
   const paymentText = args.channel === "image" ? queueDoc.webhookBody.Body || "" : matchText;
   const payment = catalogPayment(paymentText, methods, args.paymentHint, account.cardType,
@@ -921,7 +925,8 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     accountId: account.id,
     monto: monto,
     categoria: classification.categoria,
-    descripcion: args.description,
+    descripcion: args.channel === "image" && classification.subcategoria ?
+      receiptDescription(args.description, labels.category, classification.matchedTerm) : args.description,
     fecha: fechaISO,
     // La selección pendiente se reemplaza por un ID vigente antes de escribir.
     metodoPago,
@@ -940,18 +945,18 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     amountFlagged: amountFlagged,
     ...(messageSid ? { messageSid } : {}),
   };
-  if (args.channel !== "text" || amountFlagged || ambiguous || payment.warning || args.warning) {
-    const preview = [
-      ambiguous ? "" : "*¿Guardar este gasto?*", account.nombre + " · " + currency.moneda + " " + monto.toFixed(2),
-      args.description.slice(0, 180), localStamp(fechaISO),
-      "Categoría · " + classification.categoria,
-      method ? "Pago · " + method.nombre + (metodoPago === "efectivo" ? " (bolsillo)" : " (banco)") : "",
-      args.comercio, args.warning ? "⚠️ " + args.warning : "",
-      amountFlagged ? "⚠️ Importe mayor de lo habitual." : "",
-      payment.warning ? "⚠️ " + payment.warning : "",
-    ].filter(Boolean).join("\n");
+  const alternative = alternativeFor(classificationText, categories, classification);
+  if (args.channel !== "text" || amountFlagged || ambiguous || payment.warning || args.warning || alternative) {
+    const review = {
+      account: account.nombre, ...labels, merchant: args.comercio ?? "", alternative,
+      warnings: [
+        args.warning || "", amountFlagged ? "Importe mayor de lo habitual." : "", payment.warning || "",
+      ].filter(Boolean),
+    };
+    const preview = previewExpense(expense, review, method?.nombre);
     await new ChatActionService(user.id, queueDoc).propose({
-      kind: "expense", expense, input: matchText, channel: args.channel, cardType: account.cardType ?? null,
+      kind: "expense", expense, input: classificationText, channel: args.channel, review,
+      cardType: account.cardType ?? null,
       ...(method ? { paymentName: method.nombre } : { options: payment.options, preview }),
     }, preview, reply);
     await snap.ref.update({ status: "completed" });
@@ -976,7 +981,7 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
     type: "classification",
     input: {
       raw: matchText,
-      normalized: MessageParser.normalizeForMatching(matchText),
+      normalized: MessageParser.normalizeForMatching(classificationText),
       channel: args.channel,
     },
     decision: {
@@ -990,10 +995,10 @@ async function finalizeAndRegisterExpense(args: FinalizeArgs): Promise<void> {
   let msg = `${args.successTitle}\n\n` +
     `💰 Monto: ${currency.moneda} ${monto.toFixed(2)}\n` +
     `📝 Descripción: ${args.description}\n` +
-    `🏷️ Categoría: ${classification.categoria}\n` +
+    `🏷️ Categoría: ${labels.category}\n` +
     `💳 Método: ${method?.nombre}`;
   if (classification.subcategoria) {
-    msg += `\n📂 Subcategoría: ${classification.subcategoria}`;
+    msg += `\n📂 Subcategoría: ${labels.subcategory}`;
   }
   msg += "\nCuenta · " + account.nombre + (metodoPago === "efectivo" ? " (bolsillo)" : " (banco)") +
     "\nFecha · " + localStamp(fechaISO) + "\nEl saldo se actualizará por separado.";

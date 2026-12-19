@@ -3,7 +3,9 @@ import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import { ExpenseData, PaymentMethod, WhatsAppQueueDocument } from "../types";
 import { Choice, confirmChoices, Reply } from "../utils/bot-buttons";
 import { askMethod, conflictingCard, methodStillAvailable, pickMethod, unavailable } from "./payment-catalog";
-import { Movement, movementLabel, splitBalances } from "../utils/gastos-input";
+import { Menu, categoryFrom, pickOption, showMenu, startMenu, turnPage } from "./classification-menu";
+import { previewExpense, Review } from "../utils/expense-review";
+import { Movement, movementLabel, normalize, splitBalances } from "../utils/gastos-input";
 import { MessageParser } from "../utils/message-parser";
 import { triggerBalanceProjection } from "./balance-projector.service";
 import { LearningLogService } from "./learning-log.service";
@@ -11,9 +13,21 @@ import { LearningLogService } from "./learning-log.service";
 type Action =
   | { kind: "movement"; accountId: string; currency: string; move: Movement }
   | { kind: "expense"; expense: ExpenseData; input: string; channel: "text" | "image" | "audio";
+      review?: Review; menu?: Menu;
       options?: PaymentMethod[]; preview?: string; paymentName?: string; cardType?: "debit" | "credit" | null }
   | { kind: "edit"; expenseId: string; previous: number; amount: number | null }
   | { kind: "feedback"; body: string };
+
+type ExpenseAction = Extract<Action, { kind: "expense" }>;
+
+function requestConfirmation(action: ExpenseAction, key: string) {
+  const body = previewExpense(action.expense, action.review!, action.paymentName);
+  return {
+    message: "*¿Guardar este gasto?*\n" + body +
+      "\n\nResponde *sí*, *cambiar categoría* o *no*. El borrador dura 10 minutos desde el envío.",
+    choices: confirmChoices(key, true),
+  };
+}
 
 interface Draft {
   key: string;
@@ -56,34 +70,47 @@ export class ChatActionService {
       const prompt = askMethod(action.options, key, preview);
       return reply(prompt.message, prompt.choices);
     }
+    if (action.kind === "expense" && action.review) {
+      const prompt = requestConfirmation(action, key);
+      return reply(prompt.message, prompt.choices);
+    }
     return reply(preview + "\n\nResponde *sí* o *no* en 10 minutos.", confirmChoices(key));
   }
 
   async handleResponse(message: string, reply: Reply): Promise<boolean> {
-    const selected = /^gd_(yes|no)_([a-f0-9]{24})$/.exec(message);
-    const payment = /^gd_pay_([1-3])_([a-f0-9]{24})$/.exec(message);
-    const answer = selected?.[1] ?? MessageParser.parseConfirmation(message);
+    const selected = /^gd_(yes|no|class|pay_[1-3]|pick_[1-3])_([a-f0-9]{24})$/.exec(message);
+    const button = selected?.[1];
+    const payment = button?.startsWith("pay_") ? button.slice(4) : undefined;
+    const pick = button?.startsWith("pick_") ? button.slice(5) : undefined;
+    const change = button === "class" || /^cambiar (categoria|clasificacion)$/.test(normalize(message));
+    const answer = button === "yes" || button === "no" ? button : MessageParser.parseConfirmation(message);
     const ref = this.pending;
     const result = await this.db.runTransaction(async (tx): Promise<Result | null> => {
       const draft = (await tx.get(ref)).data() as Draft | undefined;
       if (!draft || draft.owner !== this.owner || (selected && selected[2] !== draft.key) ||
           this.item.createdAt.toMillis() < draft.received) {
-        return answer || payment ? { message: expired } : null;
+        return answer || selected || change ? { message: expired } : null;
       }
       const action = draft.action;
       const choosing = action.kind === "expense" && !!action.options;
-      if (payment && (!choosing || payment[2] !== draft.key)) return { message: expired };
-      if (draft.expires <= Date.now() || answer === "no" || (!choosing && !answer)) {
+      const editing = action.kind === "expense" && !!action.menu;
+      const editable = action.kind === "expense" && !!action.review && !choosing;
+      if ((payment && !choosing) || (pick && !editing) || (change && !editable)) return { message: expired };
+      if (draft.expires <= Date.now() || answer === "no" ||
+          (!choosing && !editing && !answer && !change) || message === "") {
         tx.delete(ref);
-        if (!answer && !payment && !choosing) return null;
+        if (!message || (!answer && !selected && !change)) return null;
         return { message: draft.expires <= Date.now() ? expired : "Cancelado. Tus datos siguen igual." };
       }
       if (this.item.provider === "meta") {
         const link = (await tx.get(this.db.collection("whatsapp_meta_links").doc(this.item.phoneNumber))).data();
         if (link?.userId !== this.uid || link.linkedAt.toMillis() > draft.received) return { message: expired };
       }
+      if (action.kind === "expense" && (change || editing)) {
+        return this.editClassification(tx, draft, action, pick ?? message, change);
+      }
       if (action.kind === "expense" && action.options) {
-        const method = pickMethod(payment?.[1] ?? message, action.options);
+        const method = pickMethod(payment ?? message, action.options);
         if (!method) {
           if (answer || /^\d{1,3}$/.test(message) || /^(tarjeta|cr[eé]dito|d[eé]bito)$/i.test(message)) {
             return askMethod(action.options, draft.key, action.preview ?? "");
@@ -103,11 +130,29 @@ export class ChatActionService {
         const expense = { ...action.expense, metodoPago: method.id, paymentMethodSource: "text" as const };
         const next: Action = { kind: "expense", expense, paymentName: method.nombre,
           input: action.input, channel: action.channel, cardType: action.cardType };
-        tx.set(ref, { ...draft, key, action: next });
         const warning = conflictingCard(method, account.cardType);
+        if (action.review) {
+          next.review = {
+            ...action.review,
+            warnings: warning ? [...action.review.warnings, warning] : action.review.warnings,
+          };
+        }
+        tx.set(ref, { ...draft, key, action: next });
+        if (next.review) return requestConfirmation(next, key);
         const summary = "*¿Guardar este gasto?*\n" + action.preview + "\nPago · " + method.nombre +
           (method.id === "efectivo" ? " (bolsillo)" : " (banco)") + (warning ? "\n⚠️ " + warning : "");
         return { message: summary + "\n\nResponde *sí* o *no*.", choices: confirmChoices(key) };
+      }
+      if (action.kind === "expense" && action.review && !action.expense.needsClassification) {
+        const { categoria, subcategoria } = action.expense;
+        const cat = categoria && !categoria.includes("/") ?
+          categoryFrom(await tx.get(this.categories().doc(categoria)), this.uid) : null;
+        if (!cat || cat.nombre !== action.review.category ||
+            (subcategoria && !cat.subcategorias?.some((s) =>
+              s.id === subcategoria && s.nombre === action.review?.subcategory))) {
+          const refreshed = await this.editClassification(tx, draft, action, "", true);
+          return { ...refreshed, message: "Cambió tu catálogo. Revisa la clasificación.\n\n" + refreshed.message };
+        }
       }
       const outcome = await this.apply(tx, draft);
       tx.delete(ref);
@@ -118,13 +163,74 @@ export class ChatActionService {
       const { expense, input, channel } = result.expense;
       triggerBalanceProjection(result.id);
       await new LearningLogService().append(this.uid, {
-        expenseId: result.id, type: "classification",
+        expenseId: result.id, type: expense.matchedLevel === "user_correction" ? "user_correction" : "classification",
         input: { raw: input, normalized: MessageParser.normalizeForMatching(input), channel },
-        decision: { field: "categoria", value: expense.categoria, source: "default" },
+        decision: {
+          field: "categoria", value: expense.categoria, matchedTerm: expense.matchedTerm ?? undefined,
+          source: expense.matchedLevel === "user_correction" ? "user_correction" : "default",
+        },
       });
     }
     await reply(result.message, result.choices);
     return true;
+  }
+
+  private categories() {
+    return this.db.collection("users").doc(this.uid).collection("categories");
+  }
+
+  private async editClassification(
+    tx: FirebaseFirestore.Transaction, draft: Draft, action: ExpenseAction,
+    input: string, open: boolean
+  ): Promise<Result> {
+    const current = action.menu;
+    const key = hash(draft.key + ":category:" + this.item.webhookBody.MessageSid);
+    const show = (menu: Menu) => {
+      tx.set(this.pending, { ...draft, key, action: { ...action, menu } });
+      return showMenu(menu, key);
+    };
+    const back = (next: ExpenseAction) => {
+      const clean = { ...next };
+      delete clean.menu;
+      tx.set(this.pending, { ...draft, key, action: clean });
+      return requestConfirmation(clean, key);
+    };
+    const categories = async () => {
+      const snapshot = await tx.get(this.categories());
+      const options = snapshot.docs.flatMap((doc) => {
+        const option = categoryFrom(doc, this.uid);
+        return option ? [option] : [];
+      });
+      if (options.length) return show(startMenu(options));
+      const result = back(action);
+      return { ...result, message: "No hay categorías disponibles. Agrégalas en Gastos.\n\n" + result.message };
+    };
+
+    if (open || !current) return categories();
+    if (normalize(input) === "volver") return current.parent ? categories() : back(action);
+    const page = turnPage(current, input);
+    if (page) return show(page);
+    const option = pickOption(current, input);
+    if (!option) return showMenu(current, draft.key);
+    const chosen = current.parent ?? option;
+    const cat = categoryFrom(await tx.get(this.categories().doc(chosen.id)), this.uid);
+    if (!cat || cat.nombre !== chosen.nombre) return categories();
+    const subs = cat.subcategorias ?? [];
+    if (!current.parent && subs.length) return show(startMenu(subs, chosen));
+    const sub = current.parent && option.id ? subs.find((s) => s.id === option.id) : undefined;
+    if (current.parent && option.id && (!sub || sub.nombre !== option.nombre)) {
+      return subs.length ? show(startMenu(subs, chosen)) : categories();
+    }
+    return back({
+      ...action,
+      expense: {
+        ...action.expense, categoria: cat.id, subcategoria: sub?.id ?? null,
+        matchedLevel: "user_correction", matchedTerm: sub?.nombre ?? cat.nombre, needsClassification: false,
+      },
+      review: {
+        ...action.review!, category: cat.nombre, subcategory: sub?.nombre ?? "Sin subcategoría", alternative: "",
+      },
+    });
   }
 
   private async apply(tx: FirebaseFirestore.Transaction, draft: Draft): Promise<Result> {
@@ -181,6 +287,11 @@ export class ChatActionService {
       tx.create(ref, {
         ...e, fecha: Timestamp.fromDate(new Date(e.fecha)), balanceApplied: false, createdAt: now, updatedAt: now,
       });
+      if (a.review) {
+        return { expense: a, id, message: "✅ *Gasto guardado*\n" +
+          previewExpense(e, { ...a.review, warnings: [], alternative: "" }, a.paymentName) +
+          "\nEl saldo se actualizará por separado." };
+      }
       return { expense: a, id, message: "✅ Guardé " + e.descripcion + " · " + currency + " " + e.monto.toFixed(2) +
         " en " + data.name + " con " + (a.paymentName ?? e.metodoPago) + ". El saldo se actualizará por separado." };
     }

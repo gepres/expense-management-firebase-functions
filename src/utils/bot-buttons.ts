@@ -30,13 +30,14 @@ const commands: Record<string, string> = {
 
 export function choiceCommand(id: unknown): string | null {
   if (typeof id !== "string") return null;
-  if (/^gd_(yes|no|pay_[1-3])_[a-f0-9]{24}$/.test(id)) return id;
+  if (/^gd_(yes|no|class|pick_[1-3]|pay_[1-3])_[a-f0-9]{24}$/.test(id)) return id;
   return Object.prototype.hasOwnProperty.call(commands, id) ? commands[id] : null;
 }
 
-export function confirmChoices(id: string): Choice[] {
+export function confirmChoices(id: string, classify = false): Choice[] {
   return [
     { id: "gd_yes_" + id, title: "Confirmar" },
+    ...(classify ? [{ id: "gd_class_" + id, title: "Cambiar categoría" }] : []),
     { id: "gd_no_" + id, title: "Cancelar" },
   ];
 }

@@ -118,6 +118,21 @@ Cada gasto pertenece a una **cuenta canónica** (colección top-level `accounts`
 
 > El ranking vive en el paquete compartido **`@gastos/expense-ai`** (single source of truth con el web app `gastos-backend`, que clasifica voz/recibos con la **misma** lógica). `InferenceService` acá es un adapter que inyecta Firestore + `learning_log` + LLM. El comportamiento es idéntico al descrito abajo.
 
+### Qué revisas antes de guardar por WhatsApp
+
+Para buscar coincidencias, WhatsApp separa la puntuación de las palabras. El importe y la fecha se extraen antes de preparar esa copia. La biblioteca compartida conserva su orden de búsqueda.
+
+- Con una foto, el concepto escrito se usa para la descripción y la clasificación. El comercio se sigue mostrando como referencia. Si solo hay monto, fecha o forma de pago, se utiliza el concepto del comprobante y se busca también en el comercio.
+- «Comida callejera, pague con plin» queda como «Comida callejera». En «Transporte, colectivo, pague con plin» se quita el encabezado repetido cuando el catálogo confirma que «colectivo» pertenece a Transporte. Los detalles adicionales se conservan.
+- Las fotos, audios y otros gastos que requieren confirmación muestran cuenta, importe y moneda, concepto, fecha de Lima, categoría, subcategoría, pago, comercio si existe y advertencias. Los gastos de texto que no necesitan revisión mantienen el registro inmediato.
+- Si el mismo comentario contiene dos coincidencias de subcategoría, el resumen muestra también la alternativa. En texto se pide confirmación en lugar de guardar automáticamente si hay dos rutas posibles.
+- Elige **Cambiar categoría** o escribe «cambiar clasificación». Selecciona por nombre o número, o con los botones para listas de hasta tres opciones. Puedes elegir «Sin subcategoría». Usa «más», «anterior», «volver» o «cancelar» según corresponda.
+- La elección actualiza el borrador, sin renovar sus diez minutos ni crear un movimiento. Revisa el resumen y confirma. Si la categoría cambió o desapareció, el bot pide revisarla antes de guardar.
+
+La prueba de integración usa solo Firestore local con mensajes, visión y voz simulados. Tras compilar, ejecuta `firebase emulators:exec --project demo-gastos-clasificacion --only firestore "node lib/scripts/smoke-classification.js"`.
+
+### Orden de búsqueda
+
 Orden estricto, match por **palabra/frase completa** sobre texto normalizado (sin diacríticos, minúsculas) — no `includes` substring:
 
 1. `suggestions_ideas` de subcategorías → adopta subcategoría dueña + su categoría.
