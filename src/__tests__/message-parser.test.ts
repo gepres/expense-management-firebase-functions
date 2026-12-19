@@ -232,16 +232,18 @@ test("hasTemporalHint", () => {
   assert.equal(MessageParser.hasTemporalHint("50 almuerzo"), false);
 });
 
-test("parseDateFromText: ISO y relativos", () => {
+test("parseDateFromText: ISO y relativos", (t) => {
+  // En Lima son las 19:17 del 18, aunque en UTC ya es el 19.
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: Date.parse("2026-12-19T00:17:00Z"),
+  });
+
   const iso = MessageParser.parseDateFromText("gasté 10 el 2025-05-10");
-  assert.ok(iso);
-  assert.equal(iso?.getFullYear(), 2025);
-  assert.equal(iso?.getMonth(), 4);
-  assert.equal(iso?.getDate(), 10);
+  assert.equal(iso?.toISOString(), "2025-05-11T00:17:00.000Z");
 
   const hoy = MessageParser.parseDateFromText("50 almuerzo hoy");
-  const now = new Date();
-  assert.equal(hoy?.getDate(), now.getDate());
+  assert.equal(hoy?.toISOString(), "2026-12-19T00:17:00.000Z");
 
   assert.equal(MessageParser.parseDateFromText("50 almuerzo"), null);
 });
