@@ -106,7 +106,7 @@ Resolución: `defineSecret` en `index.ts` → bindeado a la función → `proces
 
 **Var no-secreta requerida en prod:** `TZ=America/Lima` (en `.env`, bundled al deploy). Cloud Run corre en **UTC**; sin esto, `resolveQueryPeriod` (hoy/ayer/semana/mes), `parseDateFromText` y `parseFecha` calculan límites de día en UTC y, tras las 19:00 hora Perú, "hoy" salta al día siguiente y **excluye los gastos del día peruano** (bug real 2026-05-16). Perú = UTC-5 fijo. Doble protección: además `src/utils/timezone.ts` (side-effect, importado **primero** en `index.ts`). Verificable: `TZ=UTC node -e "...resolveQueryPeriod('hoy')..."` vs `TZ=America/Lima`.
 
-**Var no-secreta opcional:** `WEBAPP_URL` (en `.env`, gitignored, bundlea al deploy) — deep-link al web app que se incluye en los mensajes guiados (dead-end sin cuenta canónica + `ingreso`/`transferir`/`movimientos` retirados). Apunta a `https://expense-app-gepres.web.app/cuentas` (ruta `ListaCuentas` del web app, `BrowserRouter`). Si falta, los mensajes dicen "(sección Cuentas)" sin link.
+**Enlaces de la web.** En producción, `WEBAPP_URL` se versiona en `.env.expense-app-gepres`. Se incluye en los mensajes guiados (dead-end sin cuenta canónica + `ingreso`/`transferir`/`movimientos` retirados). Apunta a `https://gastos.genaropretill.com/cuentas` (ruta `ListaCuentas` del web app, `BrowserRouter`). Si falta, los mensajes dicen "(sección Cuentas)" sin link.
 
 **Var no-secreta opcional:** `LEARNING_LOG_PURGE_DAYS` (default `30`) — retención del soft-delete del `learning_log` antes del hard-delete (job `purgeDeletedLearningLog`, `onSchedule` diario, rec. #4 `docs/AUDIT.md`).
 

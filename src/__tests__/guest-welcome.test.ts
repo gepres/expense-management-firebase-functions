@@ -61,6 +61,33 @@ test("el menú permite conectar o consultar PRO con botones y texto, sin asumir 
   }
 });
 
+test("los enlaces para visitantes usan el dominio público y respetan la configuración local", async () => {
+  const original = process.env.WEBAPP_URL;
+  try {
+    for (const [url, origin] of [
+      ["", "https://gastos.genaropretill.com"],
+      ["http://localhost:5173/cuentas", "http://localhost:5173"],
+    ]) {
+      process.env.WEBAPP_URL = url;
+      const links: string[] = [];
+      for (const guestTopic of ["connect", "pro"] as const) {
+        await sendGuestReply({ ...guest(), guestTopic }, async () => false, async (text) => {
+          links.push(...(text.match(/https?:\/\/\S+/g) ?? []));
+          return true;
+        });
+      }
+      assert.deepEqual(links, [
+        `${origin}/configuracion?tab=whatsapp`,
+        `${origin}/registro`,
+        `${origin}/configuracion?tab=perfil`,
+      ]);
+    }
+  } finally {
+    if (original === undefined) delete process.env.WEBAPP_URL;
+    else process.env.WEBAPP_URL = original;
+  }
+});
+
 test("rechaza respuestas caducadas o tras volver a vincular y permite reintentar un envío fallido", async () => {
   const data = guest();
   assert.equal(recentGuestRequest(undefined), false);

@@ -94,7 +94,7 @@ TZ=America/Lima
 
 # Opcional: deep-link al web app en los mensajes guiados (dead-end sin
 # cuenta canónica + ingreso/transferir/movimientos retirados).
-WEBAPP_URL=https://expense-app-gepres.web.app/cuentas
+WEBAPP_URL=https://gastos.genaropretill.com/cuentas
 
 # Opcionales: modelos por tier (si se omiten, defaults de models.ts).
 # ANTHROPIC_MODEL_PRIMARY=claude-sonnet-4-6

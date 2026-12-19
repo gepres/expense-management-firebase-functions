@@ -32,7 +32,7 @@ export async function sendGuestReply(
     !data.guestTopic || !recentGuestRequest(data.inboundMs) || await linked()) return "skipped";
 
   // WEBAPP_URL también puede apuntar a /cuentas. Los enlaces parten del dominio de la web.
-  const web = new URL(process.env.WEBAPP_URL || "https://expense-app-gepres.web.app").origin;
+  const web = new URL(process.env.WEBAPP_URL || "https://gastos.genaropretill.com").origin;
   let sent: boolean;
   switch (data.guestTopic) {
   case "welcome":

@@ -32,7 +32,7 @@ Dos clases (NO se mezclan — secreto en `.env` rompe el deploy v2). Detalle: [`
 ```env
 TWILIO_WEBHOOK_URL=https://us-central1-<proyecto>.cloudfunctions.net/twilioWebhook
 TZ=America/Lima
-WEBAPP_URL=https://expense-app-gepres.web.app/cuentas
+WEBAPP_URL=https://gastos.genaropretill.com/cuentas
 ```
 
 **Secretas → Secret Manager** (las 5 credenciales, NUNCA en `.env`):
