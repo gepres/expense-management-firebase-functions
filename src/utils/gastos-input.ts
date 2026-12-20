@@ -57,7 +57,7 @@ export function localStamp(value: string) {
   const d = new Date(new Date(value).getTime() - limaOffset);
   const pad = (v: number) => String(v).padStart(2, "0");
   return pad(d.getUTCDate()) + "/" + pad(d.getUTCMonth() + 1) + "/" + d.getUTCFullYear() +
-    " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + " (Lima)";
+    " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + " (Perú)";
 }
 
 export const normalize = (s: string) =>
@@ -79,7 +79,8 @@ export function readInput(text: string, now = new Date()) {
 }
 
 export function mergeReceipt(caption: string, receipt: {
-  fecha?: string | null; monto: number; descripcion: string; metodoPago?: string | null; moneda?: string | null;
+  fecha?: string | null; monto: number; descripcion: string; comercio?: string;
+  metodoPago?: string | null; moneda?: string | null;
 }, now = new Date()) {
   const input = readInput(caption, now);
   const receiptTime = readWhen((receipt.fecha || "").replace("T", " ").replace(/(\d{2}:\d{2}):\d{2}$/, "$1"), now);
@@ -94,11 +95,18 @@ export function mergeReceipt(caption: string, receipt: {
   }
   if (input.date && receiptTime.date && localStamp(input.date.toISOString()).slice(0, 10) !==
     localStamp(receiptTime.date.toISOString()).slice(0, 10)) conflicts.push("La fecha escrita difiere de la imagen.");
-  const description = input.description.replace(
-    /\b(?:(?:con|en|del)\s+)?(?:efectivo|bolsillo|yape|plin|transferencia|tarjeta)\b/ig, ""
-  ).trim();
+  // readInput ya retiró el verbo y el importe. Una forma de pago sola no sustituye al concepto.
+  const paymentPhrase = new RegExp(
+    "\\b(?:(?:pago|pagado|abono)\\s+)?(?:(?:con|en|del|por|v[ií]a)\\s+)?" +
+      "(?:efectivo|bolsillo|yape|plin|transferencia|tarjeta(?:\\s+(?:de\\s+)?(?:cr[eé]dito|d[eé]bito))?)\\b", "ig"
+  );
+  const comment = input.description.replace(paymentPhrase, " ")
+    .replace(/\s+/g, " ").replace(/\s+([,;:])/g, "$1")
+    .replace(/^[\s,;:.-]+|[\s,;:.-]+$/g, "").trim();
+  const description = comment || receipt.descripcion?.trim() || receipt.comercio?.trim() || "Gasto por imagen";
   return {
-    invalid: input.invalid, description: description || receipt.descripcion,
+    invalid: input.invalid, description, comment,
+    classificationText: comment || [description, receipt.comercio].filter(Boolean).join(" "),
     amount: input.amount || receipt.monto, payment: payment || receipt.metodoPago || undefined,
     date: (input.date ?? receiptTime.date)?.toISOString(), conflict: conflicts.join(" "),
     currency: /usd|d[oó]lar|\$/i.test(caption) ? "USD" :

@@ -28,7 +28,7 @@ test("importe al final, fecha corta y reloj de Lima", () => {
   const input = readInput(s, now);
   assert.deepEqual(MessageParser.parseExpenseFromText(s), { amount: 35.9, description: "comida" });
   assert.equal(input.date?.toISOString(), "2026-11-04T01:14:00.000Z");
-  assert.equal(localStamp(input.date!.toISOString()), "03/11/2026 20:14 (Lima)");
+  assert.equal(localStamp(input.date!.toISOString()), "03/11/2026 20:14 (Perú)");
   assert.equal(readWhen("ayer a las 12:00 am", now).date?.toISOString(), "2026-12-14T05:00:00.000Z");
   assert.equal(readWhen("hoy 12:45pm", now).date?.toISOString(), "2026-12-15T17:45:00.000Z");
   assert.equal(readWhen("03/11/2026 20:14", now).date?.toISOString(), input.date?.toISOString());
