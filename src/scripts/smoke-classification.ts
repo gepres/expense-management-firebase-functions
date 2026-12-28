@@ -49,8 +49,15 @@ async function run() {
     return true;
   });
   mock.method(meta, "downloadMetaMedia", async (type: string) => ({ mimeType: type, base64: "dGVzdA==" }));
+  // Cargo de hace seis días. El emulador usa un reloj real para la caducidad de las confirmaciones.
+  const day = new Date(Date.now() - (6 * 24 + 5) * 3600000);
+  const isoDay = day.toISOString().slice(0, 10);
+  const month = "Ene Feb Mar Abr May Jun Jul Ago Sep Oct Nov Dic".split(" ")[day.getUTCMonth()];
+  const dow = "Dom Lun Mar Mié Jue Vie Sáb".split(" ")[day.getUTCDay()];
+  const expected = isoDay.split("-").reverse().join("/") + " 21:20 (Perú)";
+  let stamp = dow + " " + day.getUTCDate() + " " + month + " | 9:20 pm";
   mock.method(AnthropicService.prototype, "extractReceiptData", async () => ({
-    descripcion: "Compra", comercio: "Rappi", monto: 8, moneda: "PEN", fecha: "2026-12-17 22:19",
+    descripcion: "Compra", comercio: "Rappi", monto: 8, moneda: "PEN", fecha: stamp,
     metodoPago: "plin", categoria: "otros", subcategoria: null,
   }));
   mock.method(TranscriptionService.prototype, "transcribeAudio", async () => "Gasté 8 en anticucho, con Plin.");
@@ -79,24 +86,33 @@ async function run() {
   const photo = await send("Comida callejera, pague con plin", "image/jpeg");
   assert.match(photo.text, /Descripción · Comida callejera\n/);
   assert.match(photo.text, /Categoría · Alimentos\nSubcategoría · Comida callejera/);
+  assert.ok(photo.text.includes(expected));
   const old = photo.button("Confirmar");
   const menu = await send(photo.button("Cambiar categoría"));
   const sub = await send(menu.button("Transporte"));
   assert.match((await send("sí")).text, /Elige una subcategoría/);
   const updated = await send(sub.button("Colectivo"));
   assert.match(updated.text, /Categoría · Transporte\nSubcategoría · Colectivo/);
-  for (const label of ["Principal", "PEN 8.00", "17/12/2026 22:19", "Plin (banco)", "Rappi"]) {
+  for (const label of ["Principal", "PEN 8.00", expected, "Plin (banco)", "Rappi"]) {
     assert.ok(updated.text.includes(label));
   }
   assert.match((await send(old)).text, /no está disponible/);
   assert.equal((await expenses()).size, 0);
   const confirm = updated.button("Confirmar");
-  assert.match((await send(confirm)).text, /Gasto guardado/);
+  const saved = await send(confirm);
+  assert.match(saved.text, /Gasto guardado/);
+  assert.ok(saved.text.includes(expected));
   await send(confirm);
   const result = await expenses();
   assert.equal(result.size, 1);
   assert.equal(result.docs[0].data().subcategoria, "bus");
   assert.equal(result.docs[0].data().matchedLevel, "user_correction");
+  assert.equal(result.docs[0].data().fecha.toMillis(), Date.parse(isoDay + "T21:20:00-05:00"));
+  stamp = "21:20:00";
+  const unclear = await send("Comida callejera", "image/jpeg");
+  assert.match(unclear.text, /Reenvía la foto con la fecha/);
+  assert.equal((await expenses()).size, 1);
+  stamp = "2026-12-17 22:19";
   const second = await send("Transporte, colectivo, pague con plin", "image/jpeg");
   assert.match(second.text, /Descripción · Colectivo\n/);
   assert.match(second.text, /Categoría · Transporte\nSubcategoría · Colectivo/);
@@ -133,7 +149,7 @@ async function run() {
   assert.match(changed.text, /Cambió tu catálogo/);
   await send("cancelar");
   assert.equal((await expenses()).size, 1);
-  console.log("OK · fotos, voz, tarjetas, botones antiguos, cancelación, catálogo vigente y registro único.");
+  console.log("OK · fecha visible y guardada, fecha dudosa, fotos, voz, tarjetas, botones y registro único.");
   await db.terminate();
 }
 

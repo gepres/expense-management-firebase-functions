@@ -444,8 +444,12 @@ async function processImageMessage(
     const caption = MessageParser.sanitizeInput(webhookBody.Body ?? "");
     const merged = mergeReceipt(caption, extractionResult, item.createdAt.toDate());
     if (merged.invalid) {
-      await reply(invalidAmount);
-      await snap.ref.update({ status: "completed", error: "ambiguous caption" });
+      await reply(merged.invalidDate ?
+        "No pude confirmar la fecha del comprobante. Reenvía la foto con la fecha y, si quieres, la hora. " +
+        "Ejemplo: *taxi el 15/04/2026 a las 8:10 pm*. No guardé ningún movimiento." :
+        invalidAmount);
+      await snap.ref.update({ status: "completed", error: merged.invalidDate ?
+        "ambiguous receipt date" : "ambiguous caption" });
       return;
     }
     if (movementIntent(caption)) {

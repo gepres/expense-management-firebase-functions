@@ -52,7 +52,8 @@ export const HELP_TOPICS: Record<HelpTopicKey, HelpTopic> = {
       "• Boleta / factura / recibo\n" +
       "• Captura de Yape o Plin\n" +
       "• Comprobante de transferencia\n" +
-      "Agrega un comentario como «taxi con Yape» o «abono al bolsillo». Revisa el importe antes de confirmar.\n\n" +
+      "Agrega un comentario como «taxi con Yape» o «abono al bolsillo». " +
+      "Para corregir la fecha, escribe «taxi el 15/04/2026 a las 8:10 pm». Revisa los datos antes de confirmar.\n\n" +
       "🎤 *Audio*\n" +
       "Manda una nota de voz: \"Gasté 25 soles en " +
       "almuerzo\". Te muestro lo que entendí antes de guardar.\n\n" +
