@@ -3,7 +3,7 @@ import { Account, PaymentMethod, UserData, WhatsAppQueueDocument } from "../type
 import { buildHelpTopic } from "../config/help";
 import { Reply, methodChoices, walletChoices } from "../utils/bot-buttons";
 import { localStamp, movementHelp, movementIntent, movementLabel,
-  normalize, readInput, readMovement } from "../utils/gastos-input";
+  normalize, readMovement } from "../utils/gastos-input";
 import { ChatActionService } from "./chat-action.service";
 import { InferenceService } from "./inference.service";
 import { catalogPayment, methodList, pickMethod } from "./payment-catalog";
@@ -29,7 +29,7 @@ export async function proposeMovement(user: UserData, account: Account, reply: R
     await reply("Elige una cuenta de la misma moneda con *usar cuenta nombre*. No registré el movimiento.");
     return;
   }
-  if (receipt?.date && !readInput(message).date) move.date = receipt.date;
+  if (receipt?.date) move.date = receipt.date;
   const conflict = receipt && move.amount !== receipt.amount ?
     "\n⚠️ La imagen indica " + receipt.amount.toFixed(2) + ". Revisa el importe escrito." : "";
   await new ChatActionService(user.id, item).propose({

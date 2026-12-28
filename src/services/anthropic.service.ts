@@ -72,6 +72,8 @@ export class AnthropicService {
     try {
       // Prompt + parsing del paquete compartido @gastos/expense-ai
       // (single source of truth, mismo que gastos-backend web).
+      // La hora de recepción está en la cola. Resolver allí el año de «Mar 22 Dic» y fechas similares.
+      const options = { literalDate: true };
       const { value: response, info } = await this.send("wa_vision", {
         // Comprobante (vision) → tier "vision" (aislado de "primary" para
         // poder bajar SOLO el OCR a Haiku vía ANTHROPIC_MODEL_VISION).
@@ -91,7 +93,7 @@ export class AnthropicService {
             },
             {
               type: "text",
-              text: buildReceiptExtractionPrompt(),
+              text: buildReceiptExtractionPrompt(options),
             },
           ],
         }],
@@ -104,7 +106,7 @@ export class AnthropicService {
         throw new Error("Unexpected response type from Anthropic");
       }
 
-      const parsed = parseReceipt(content);
+      const parsed = parseReceipt(content, options);
       if (!parsed) {
         logger.error("No se pudo parsear la respuesta del comprobante");
         return null;
@@ -119,7 +121,7 @@ export class AnthropicService {
         monto: parsed.monto,
         comercio: parsed.comercio,
         descripcion: parsed.descripcion,
-        fecha: parsed.hora ?
+        fecha: parsed.hora && !/\d{1,2}:\d{2}/.test(parsed.fecha) ?
           `${parsed.fecha} ${parsed.hora}` :
           parsed.fecha,
         metodoPago: parsed.metodoPago.toLowerCase(),

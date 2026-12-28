@@ -78,12 +78,64 @@ export function readInput(text: string, now = new Date()) {
   return { amount, description, invalid, date: when.date };
 }
 
+// Las abreviaturas solo se interpretan en el campo de fecha de la foto, nunca en importes o conceptos.
+const weekdays = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
+
+function receiptCalendar(value: string, now: Date): Date | null {
+  const parts = value.replace(/\b(?:el|de|del)\b/g, " ").trim().split(/[\s/-]+/);
+  // «Mar 22 Dic» empieza con martes. En «22 Mar» el mes es marzo.
+  const weekday = weekdays.findIndex((w) => w === parts[0] || w.slice(0, 3) === parts[0]);
+  if (weekday >= 0) parts.shift();
+  if (parts.length === 1 && relative.test(parts[0])) return readWhen(parts[0], now).date;
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (/^\d{4}$/.test(parts[0])) parts.reverse();
+  const [d, month, year] = parts;
+  if (!/^\d{1,2}$/.test(d) || (year && !/^(?:\d{2}|\d{4})$/.test(year))) return null;
+  const name = month.replace(/^set(iembre)?$/, "sep").replace(/^sept$/, "sep");
+  const m = /^\d{1,2}$/.test(month) ? Number(month) :
+    months.findIndex((v) => v === name || v.slice(0, 3) === name) + 1;
+  if (!m || m > 12) return null;
+
+  // La misma regla de año que en «el 22 de diciembre», anclada al mensaje y no al momento del reintento.
+  const stamp = year ? d + "/" + m + "/" + year : "el " + d + " de " + months[m - 1];
+  const date = readWhen(stamp, now).date;
+  if (!date || (weekday >= 0 && new Date(date.getTime() - limaOffset).getUTCDay() !== weekday)) return null;
+  return date;
+}
+
+function receiptTimestamp(raw: string, caption: string, written: Date | null, now: Date) {
+  const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,]/g, " ")
+    // El OCR puede transcribir la barra entre el mes y la hora como «1», «I» o «l».
+    .replace(/([a-z])\.?\s+[1il]\s+(?=\d{1,2}:)/, "$1 ")
+    .replace(/(\d)\.(?=\d)/g, "$1/")
+    .replace(/(\d{1,2}:\d{2}):[0-5]\d\b/, "$1").replace(/\./g, "").trim();
+  const time = text.match(clock)?.[0];
+  const imageDay = receiptCalendar(text.replace(clock, " ").trim(), now);
+  const imageTime = time ? readWhen(time, now).date : null;
+  const writtenDay = written && (numericDate.test(caption) || namedDate.test(caption) || relative.test(caption)) ?
+    written : null;
+  const writtenTime = written && clock.test(caption) ? written : null;
+  const day = writtenDay ?? imageDay;
+  if (!day || (time && !imageTime && !writtenTime)) return null;
+
+  // Una fecha escrita sin hora respeta el reloj visible y viceversa.
+  const localDay = (date: Date) => new Date(date.getTime() - limaOffset);
+  const result = localDay(day);
+  const hm = localDay(writtenTime ?? imageTime ?? now);
+  result.setUTCHours(hm.getUTCHours(), hm.getUTCMinutes(), 0, 0);
+  return {
+    iso: new Date(result.getTime() + limaOffset).toISOString(),
+    differentDay: writtenDay && imageDay &&
+      localDay(writtenDay).toISOString().slice(0, 10) !== localDay(imageDay).toISOString().slice(0, 10),
+  };
+}
+
 export function mergeReceipt(caption: string, receipt: {
   fecha?: string | null; monto: number; descripcion: string; comercio?: string;
   metodoPago?: string | null; moneda?: string | null;
 }, now = new Date()) {
   const input = readInput(caption, now);
-  const receiptTime = readWhen((receipt.fecha || "").replace("T", " ").replace(/(\d{2}:\d{2}):\d{2}$/, "$1"), now);
+  const receiptTime = receiptTimestamp(receipt.fecha || "", caption, input.date, now);
   const method = normalize(caption).match(/\b(efectivo|bolsillo|yape|plin|transferencia|tarjeta)\b/)?.[1];
   const conflicts: string[] = [];
   if (input.amount && input.amount !== receipt.monto) {
@@ -93,8 +145,7 @@ export function mergeReceipt(caption: string, receipt: {
   if (payment && receipt.metodoPago && payment !== normalize(receipt.metodoPago)) {
     conflicts.push("La imagen sugiere " + receipt.metodoPago + ".");
   }
-  if (input.date && receiptTime.date && localStamp(input.date.toISOString()).slice(0, 10) !==
-    localStamp(receiptTime.date.toISOString()).slice(0, 10)) conflicts.push("La fecha escrita difiere de la imagen.");
+  if (receiptTime?.differentDay) conflicts.push("La fecha escrita difiere de la imagen.");
   // readInput ya retiró el verbo y el importe. Una forma de pago sola no sustituye al concepto.
   const paymentPhrase = new RegExp(
     "\\b(?:(?:pago|pagado|abono)\\s+)?(?:(?:con|en|del|por|v[ií]a)\\s+)?" +
@@ -105,10 +156,10 @@ export function mergeReceipt(caption: string, receipt: {
     .replace(/^[\s,;:.-]+|[\s,;:.-]+$/g, "").trim();
   const description = comment || receipt.descripcion?.trim() || receipt.comercio?.trim() || "Gasto por imagen";
   return {
-    invalid: input.invalid, description, comment,
+    invalid: input.invalid || !receiptTime, invalidDate: !receiptTime, description, comment,
     classificationText: comment || [description, receipt.comercio].filter(Boolean).join(" "),
     amount: input.amount || receipt.monto, payment: payment || receipt.metodoPago || undefined,
-    date: (input.date ?? receiptTime.date)?.toISOString(), conflict: conflicts.join(" "),
+    date: receiptTime?.iso, conflict: conflicts.join(" "),
     currency: /usd|d[oó]lar|\$/i.test(caption) ? "USD" :
       /\b(?:soles?|pen)\b|s\//i.test(caption) ? "PEN" : receipt.moneda || undefined,
   };
