@@ -80,20 +80,39 @@ export function readInput(text: string, now = new Date()) {
 
 // Las abreviaturas solo se interpretan en el campo de fecha de la foto, nunca en importes o conceptos.
 const weekdays = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
+// Algunos vouchers imprimen la fecha en inglés. «Mar» se lee antes en español.
+const englishDays = "sunday monday tuesday wednesday thursday friday saturday".split(" ");
+const englishMonths = ("january february march april may june july august september " +
+  "october november december").split(" ");
+
+function nameIndex(value: string, ...lists: string[][]) {
+  for (const list of lists) {
+    const index = list.findIndex((name) => name === value || name.slice(0, 3) === value);
+    if (index >= 0) return index;
+  }
+  return -1;
+}
 
 function receiptCalendar(value: string, now: Date): Date | null {
-  const parts = value.replace(/\b(?:el|de|del)\b/g, " ").trim().split(/[\s/-]+/);
-  // «Mar 22 Dic» empieza con martes. En «22 Mar» el mes es marzo.
-  const weekday = weekdays.findIndex((w) => w === parts[0] || w.slice(0, 3) === parts[0]);
-  if (weekday >= 0) parts.shift();
+  const parts = value.replace(/\b(?:el|de|del)\b/g, " ")
+    // «22DIC26» llega sin espacios en algunos vouchers.
+    .replace(/\b(\d{1,2})([a-z]{3,10})(\d{4}|\d{2})?\b/, "$1 $2 $3")
+    .split(/[\s/-]+/).filter(Boolean);
   if (parts.length === 1 && relative.test(parts[0])) return readWhen(parts[0], now).date;
+  // «Hoy, 28 dic» se refiere al día de la captura. La fecha impresa es la que cuenta.
+  if (parts.length > 1 && relative.test(parts[0])) parts.shift();
+  // «Mar 22 Dic» empieza con martes. En «22 Mar» y «Mar 22 2026» el mes es marzo.
+  const monthFirst = parts.length === 3 && /^\d{1,2}$/.test(parts[1]) && /^\d{4}$/.test(parts[2]);
+  const weekday = monthFirst ? -1 : nameIndex(parts[0] ?? "", weekdays, englishDays);
+  if (weekday >= 0) parts.shift();
   if (parts.length !== 2 && parts.length !== 3) return null;
   if (/^\d{4}$/.test(parts[0])) parts.reverse();
+  if (/^[a-z]+$/.test(parts[0])) parts.splice(0, 2, parts[1], parts[0]);
   const [d, month, year] = parts;
   if (!/^\d{1,2}$/.test(d) || (year && !/^(?:\d{2}|\d{4})$/.test(year))) return null;
   const name = month.replace(/^set(iembre)?$/, "sep").replace(/^sept$/, "sep");
   const m = /^\d{1,2}$/.test(month) ? Number(month) :
-    months.findIndex((v) => v === name || v.slice(0, 3) === name) + 1;
+    nameIndex(name, months, englishMonths) + 1;
   if (!m || m > 12) return null;
 
   // La misma regla de año que en «el 22 de diciembre», anclada al mensaje y no al momento del reintento.
@@ -104,7 +123,9 @@ function receiptCalendar(value: string, now: Date): Date | null {
 }
 
 function receiptTimestamp(raw: string, caption: string, written: Date | null, now: Date) {
-  const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,]/g, " ")
+  const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,–—]/g, " ")
+    .replace(/\b(?:fecha|hora)\b\s*:?/g, " ")
+    .replace(/(\d:\d{2})\s*(?:hrs?|h|horas)\b/, "$1")
     // El OCR puede transcribir la barra entre el mes y la hora como «1», «I» o «l».
     .replace(/([a-z])\.?\s+[1il]\s+(?=\d{1,2}:)/, "$1 ")
     .replace(/(\d)\.(?=\d)/g, "$1/")

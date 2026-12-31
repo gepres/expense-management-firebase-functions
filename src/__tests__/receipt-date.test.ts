@@ -53,3 +53,28 @@ test("el comentario corrige solo la parte indicada sin perder la otra", () => {
   assert.equal(photo("21:20:00", "Suscripción el 22/12/2026").date, "2026-12-23T02:20:00.000Z");
   assert.equal(photo("Lun 22 Dic 21:20", "Suscripción el 22/12/2026 a las 8:15pm").invalid, false);
 });
+
+test("vouchers con la fecha pegada, el mes delante o en inglés y restos junto a la hora", () => {
+  for (const value of ["22DIC26 21:20", "22DIC2026 21:20:00", "22dic 21:20", "DIC 22, 2026 21:20:00",
+    "Dec 22, 2026 9:20 PM", "22 Dec 2026 21:20", "Tue, Dec 22 2026 21:20", "22 dic. 2026 - 09:20 pm",
+    "22 dic. 2026 - 21:20:00", "Martes, 22 Diciembre 2026 – 09:20 p.m.", "22/12/2026 - 21:20", "22 dic 21:20 hrs",
+    "22/12/2026 21:20:00h", "Fecha: 22/12/2026 Hora: 21:20"]) {
+    assert.equal(photo(value).date, "2026-12-23T02:20:00.000Z", value);
+  }
+  assert.equal(photo("15 Aug 2026 10:00").date, "2026-08-15T15:00:00.000Z");
+  assert.equal(photo("January 5, 2026 10:00").date, "2026-01-05T15:00:00.000Z");
+  assert.equal(photo("Mar 22, 2026 10:00").date, "2026-03-22T15:00:00.000Z");
+});
+
+test("«Hoy» o «Ayer» junto a una fecha no la sustituyen, porque dependen del día de la captura", () => {
+  assert.equal(photo("Hoy, 28 dic 9:20 am").date, "2026-12-28T14:20:00.000Z");
+  assert.equal(photo("Hoy, 27 dic 9:20 am").date, "2026-12-27T14:20:00.000Z");
+  assert.equal(photo("Ayer 9:20 pm").date, "2026-12-28T02:20:00.000Z");
+});
+
+test("los formatos nuevos mantienen el rechazo de fechas imposibles, ambiguas o contradictorias", () => {
+  for (const value of ["31FEB26 21:20", "22XYZ26 21:20", "Mon, Dec 22 2026 21:20", "Mar 22 21:20", "12/22/2026 21:20",
+    "DIC 2026 21:20", "32 Dec 2026", "Lun 22 2026 21:20", "22 dic 25:10 hrs", "22 dic 23 dic 21:20"]) {
+    assert.equal(photo(value).invalidDate, true, value);
+  }
+});
