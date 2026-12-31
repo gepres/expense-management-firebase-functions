@@ -8,7 +8,8 @@ export interface Menu {
   options: Option[];
   start: number;
 }
-const size = 8;
+// La lista completa va en un mensaje. Con nombres de 70 caracteres, 40 opciones caben en los 4096 de WhatsApp.
+const size = 40;
 
 export function categoryFrom(doc: FirebaseFirestore.DocumentSnapshot, uid: string): Category | null {
   const data = doc.data();
@@ -37,13 +38,18 @@ export function showMenu(menu: Menu, key: string) {
     id: "gd_pick_" + (i + 1) + "_" + key,
     title: name.length <= 20 && names.indexOf(name) === names.lastIndexOf(name) ? name : "Opción " + (i + 1),
   })) : [];
-  const nav = [start > 0 ? "*anterior*" : "", start + size < options.length ? "*más*" : ""].filter(Boolean);
+  const left = options.length - start - page.length;
+  const nav = [
+    left > 0 ? "Opciones que faltan: " + left + ". Escribe *más* para verlas." : "",
+    start > 0 ? "Escribe *anterior* para ver las opciones previas." : "",
+  ].filter(Boolean).join(" ");
   const message = [
-    parent ? "*Elige una subcategoría de " + parent.nombre + "*" : "*Elige una categoría*",
+    parent ? "*Elige una subcategoría de " + parent.nombre.slice(0, 70) + "*" : "*Elige una categoría*",
     names.map((name, i) => (i + start + 1) + ". " + name).join("\n"),
-    "Responde con el número o el nombre." + (nav.length ? " Páginas · " + nav.join(" / ") : ""),
+    nav,
+    "Responde con el número o el nombre.",
     "*Volver* para regresar o *cancelar* para descartar. El gasto sigue sin guardar.",
-  ].join("\n\n");
+  ].filter(Boolean).join("\n\n");
   return { message, choices };
 }
 
@@ -60,6 +66,6 @@ export function pickOption(menu: Menu, value: string) {
 export function turnPage(menu: Menu, value: string): Menu | null {
   const text = normalize(value);
   if (text === "mas" && menu.start + size < menu.options.length) return { ...menu, start: menu.start + size };
-  if (text === "anterior" && menu.start > 0) return { ...menu, start: menu.start - size };
+  if (text === "anterior" && menu.start > 0) return { ...menu, start: Math.max(0, menu.start - size) };
   return null;
 }

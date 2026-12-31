@@ -242,7 +242,12 @@ async function handleQueueDoc(
         MessageParser.isCommandMessage(message).command === "inicio" ||
         /^(?:hola[!¡.]*|gepres design|apps|servicios|gastos de gepres)$/.test(normalize(message));
       if (help || greeting) {
-        await new ChatActionService(user.id, data).handleResponse(message, reply);
+        const answered = await new ChatActionService(user.id, data).handleResponse(message, reply);
+        if (answered && greeting) {
+          // «Servicios» también es una categoría. Si había un menú abierto, ya se respondió.
+          await snap.ref.update({ status: "completed" });
+          return;
+        }
         const topic = help && resolveHelpTopic(help.rest);
         if (greeting) {
           await reply(buildOnboarding(user.name), menuChoices);
