@@ -455,6 +455,7 @@ async function processImageMessage(
     if (movementIntent(caption)) {
       await proposeMovement(user, account, reply, item, caption, {
         amount: extractionResult.monto, currency: extractionResult.moneda || undefined, date: merged.date,
+        missingDate: merged.missingDate,
       });
       await snap.ref.update({ status: "completed" });
       return;

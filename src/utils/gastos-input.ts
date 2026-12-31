@@ -122,6 +122,9 @@ function receiptCalendar(value: string, now: Date): Date | null {
   return date;
 }
 
+export const missingDateNotice = "No vi la fecha en la foto. Usé la del envío. " +
+  "Si no es correcta, cancela y reenvía la foto con la fecha.";
+
 function receiptTimestamp(raw: string, caption: string, written: Date | null, now: Date) {
   const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,–—]/g, " ")
     .replace(/\b(?:fecha|hora)\b\s*:?/g, " ")
@@ -131,12 +134,15 @@ function receiptTimestamp(raw: string, caption: string, written: Date | null, no
     .replace(/(\d)\.(?=\d)/g, "$1/")
     .replace(/(\d{1,2}:\d{2}):[0-5]\d\b/, "$1").replace(/\./g, "").trim();
   const time = text.match(clock)?.[0];
-  const imageDay = receiptCalendar(text.replace(clock, " ").trim(), now);
+  const printed = text.replace(clock, " ").trim();
+  const imageDay = receiptCalendar(printed, now);
   const imageTime = time ? readWhen(time, now).date : null;
   const writtenDay = written && (numericDate.test(caption) || namedDate.test(caption) || relative.test(caption)) ?
     written : null;
   const writtenTime = written && clock.test(caption) ? written : null;
-  const day = writtenDay ?? imageDay;
+  // Solo si no hay ninguna fecha se propone el día del envío, con aviso. Una fecha dudosa se rechaza.
+  const missing = !writtenDay && !/[a-z0-9]/.test(printed);
+  const day = writtenDay ?? imageDay ?? (missing ? now : null);
   if (!day || (time && !imageTime && !writtenTime)) return null;
 
   // Una fecha escrita sin hora respeta el reloj visible y viceversa.
@@ -144,7 +150,10 @@ function receiptTimestamp(raw: string, caption: string, written: Date | null, no
   const result = localDay(day);
   const hm = localDay(writtenTime ?? imageTime ?? now);
   result.setUTCHours(hm.getUTCHours(), hm.getUTCMinutes(), 0, 0);
+  // La hora visible aún no llega hoy, así que la operación fue otro día.
+  if (missing && result > localDay(now)) return null;
   return {
+    missing,
     iso: new Date(result.getTime() + limaOffset).toISOString(),
     differentDay: writtenDay && imageDay &&
       localDay(writtenDay).toISOString().slice(0, 10) !== localDay(imageDay).toISOString().slice(0, 10),
@@ -166,6 +175,7 @@ export function mergeReceipt(caption: string, receipt: {
   if (payment && receipt.metodoPago && payment !== normalize(receipt.metodoPago)) {
     conflicts.push("La imagen sugiere " + receipt.metodoPago + ".");
   }
+  if (receiptTime?.missing) conflicts.push(missingDateNotice);
   if (receiptTime?.differentDay) conflicts.push("La fecha escrita difiere de la imagen.");
   // readInput ya retiró el verbo y el importe. Una forma de pago sola no sustituye al concepto.
   const paymentPhrase = new RegExp(
@@ -180,7 +190,7 @@ export function mergeReceipt(caption: string, receipt: {
     invalid: input.invalid || !receiptTime, invalidDate: !receiptTime, description, comment,
     classificationText: comment || [description, receipt.comercio].filter(Boolean).join(" "),
     amount: input.amount || receipt.monto, payment: payment || receipt.metodoPago || undefined,
-    date: receiptTime?.iso, conflict: conflicts.join(" "),
+    date: receiptTime?.iso, missingDate: !!receiptTime?.missing, conflict: conflicts.join(" "),
     currency: /usd|d[oó]lar|\$/i.test(caption) ? "USD" :
       /\b(?:soles?|pen)\b|s\//i.test(caption) ? "PEN" : receipt.moneda || undefined,
   };

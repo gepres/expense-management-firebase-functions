@@ -2,7 +2,7 @@ import { getFirestore } from "firebase-admin/firestore";
 import { Account, PaymentMethod, UserData, WhatsAppQueueDocument } from "../types";
 import { buildHelpTopic } from "../config/help";
 import { Reply, methodChoices, walletChoices } from "../utils/bot-buttons";
-import { localStamp, movementHelp, movementIntent, movementLabel,
+import { localStamp, missingDateNotice, movementHelp, movementIntent, movementLabel,
   normalize, readMovement } from "../utils/gastos-input";
 import { ChatActionService } from "./chat-action.service";
 import { InferenceService } from "./inference.service";
@@ -18,7 +18,8 @@ export function paymentPreference(user: UserData, catalog?: PaymentMethod[]) {
 }
 
 export async function proposeMovement(user: UserData, account: Account, reply: Reply,
-  item: WhatsAppQueueDocument, message: string, receipt?: { amount: number; currency?: string; date?: string }) {
+  item: WhatsAppQueueDocument, message: string,
+  receipt?: { amount: number; currency?: string; date?: string; missingDate?: boolean }) {
   const move = readMovement(message, item.createdAt.toDate(), receipt?.amount);
   if (!move) {
     await reply(movementHelp);
@@ -32,10 +33,11 @@ export async function proposeMovement(user: UserData, account: Account, reply: R
   if (receipt?.date) move.date = receipt.date;
   const conflict = receipt && move.amount !== receipt.amount ?
     "\n⚠️ La imagen indica " + receipt.amount.toFixed(2) + ". Revisa el importe escrito." : "";
+  const dateNotice = receipt?.missingDate ? "\n⚠️ " + missingDateNotice : "";
   await new ChatActionService(user.id, item).propose({
     kind: "movement", accountId: account.id, currency: account.moneda, move,
   }, "*" + movementLabel(move) + "*\n" + account.nombre + " · " + account.moneda + " " +
-    move.amount.toFixed(2) + "\n" + localStamp(move.date) + "\n" + move.description + conflict +
+    move.amount.toFixed(2) + "\n" + localStamp(move.date) + "\n" + move.description + conflict + dateNotice +
     "\nSolo se actualizará tu registro en Gastos. Esto no hace operaciones bancarias.", reply);
 }
 
