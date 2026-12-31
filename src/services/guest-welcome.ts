@@ -25,14 +25,18 @@ export function recentGuestRequest(inboundMs?: number) {
     inboundMs <= now && now - inboundMs < 15 * 60 * 1000;
 }
 
+// WEBAPP_URL también puede apuntar a /cuentas. Los enlaces parten del dominio de la web.
+export function webOrigin() {
+  return new URL(process.env.WEBAPP_URL || "https://gastos.genaropretill.com").origin;
+}
+
 export async function sendGuestReply(
   data: WhatsAppQueueDocument, linked: () => Promise<boolean>, reply: Reply
 ) {
   if (data.provider !== "meta" || data.metaUserId || data.linkHash || data.farewellUntilMs !== undefined ||
     !data.guestTopic || !recentGuestRequest(data.inboundMs) || await linked()) return "skipped";
 
-  // WEBAPP_URL también puede apuntar a /cuentas. Los enlaces parten del dominio de la web.
-  const web = new URL(process.env.WEBAPP_URL || "https://gastos.genaropretill.com").origin;
+  const web = webOrigin();
   let sent: boolean;
   switch (data.guestTopic) {
   case "welcome":

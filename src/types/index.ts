@@ -106,6 +106,8 @@ export interface UserData {
   email?: string;
   whatsappPhone?: string;
   whatsappLinkedAt?: string;
+  role?: string;
+  promoExpiresAt?: Timestamp | Date | string | number | null;
   createdAt?: string;
   updatedAt?: string;
 }
