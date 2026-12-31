@@ -89,11 +89,14 @@ Costo **lineal** en nº de usuarios (sin economía de escala: es por token).
 
 ## 4. La cuota es el techo real por usuario
 
-`quota.service.ts` corta por `totalTokens` mensuales:
+`quota.service.ts` corta por `totalTokens` mensuales. Los límites guardados en
+el panel (`appConfig/aiQuota`) mandan sobre los valores de esta tabla, que solo
+se aplican si no hay ninguno guardado:
 
 | Rol | `AI_QUOTA_*` default | Tope tokens/mes | Gasto IA máx/usuario/mes (85/15) |
 |---|---|---:|---:|
 | `standard` | `AI_QUOTA_STANDARD_TOKENS` | **100.000** | ~$0.48 (se **bloquea** antes de llegar a 200k) |
+| `promocional` | `AI_QUOTA_PROMOCIONAL_TOKENS` | **80.000** | ~$0.38 |
 | `pro` | `AI_QUOTA_PRO_TOKENS` | **2.000.000** | ~$9.60 |
 | `admin` | — | ∞ | sin tope |
 

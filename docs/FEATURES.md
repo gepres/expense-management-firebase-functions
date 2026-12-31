@@ -206,9 +206,13 @@ Feature multi-repo (contrato completo: `gastos/docs/ai-usage.md`).
 - **Cuota (Fase 2):** `checkQuota()` (`services/quota.service.ts`) +
   `aiQuotaBlocked()` se ejecutan **antes** de los 3 caminos con IA:
   imagen, audio y el fallback LLM de texto. Si el usuario superó su
-  cuota mensual (límite por rol, env `AI_QUOTA_*`, mismo doc/cálculo que
-  el backend; `admin` = ilimitado) → el bot responde con la fecha de
-  reinicio y cierra el item `completed` **sin retry**.
+  cuota mensual, el bot responde con la fecha de reinicio y cierra el
+  item `completed` **sin retry**.
+- **Límite:** el mismo que calcula la API. Manda lo guardado en el panel
+  (`appConfig/aiQuota`: `standardTokens`, `promocionalTokens`,
+  `proTokens`) y, si falta, las env `AI_QUOTA_*`. Se suman los tokens
+  extra del mes (`aiQuotaAdjust/{uid}_{YYYY-MM}.bonusTokens`). Una
+  promoción vencida usa el límite `standard`; `admin` no tiene límite.
 - Los **comandos / consultas / regex** (saldo, ayuda, resumen,
   confirmaciones, gasto parseado por regex) **no** pasan por el chequeo
   → siguen funcionando aunque el usuario esté sin cuota.

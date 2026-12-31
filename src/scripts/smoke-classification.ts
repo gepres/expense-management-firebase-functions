@@ -186,7 +186,17 @@ async function run() {
   await promo(60000);
   assert.match((await send(pending.button("Confirmar"))).text, /Gasto guardado/);
   assert.equal((await expenses()).size, 2);
-  console.log("OK · fecha visible y guardada, fecha dudosa, fotos, voz, tarjetas, botones, registro único y plan.");
+  // Los límites del panel también valen en el bot, con los tokens extra del mes.
+  const usage = uid + "_" + new Date().toISOString().slice(0, 7);
+  await user.set({ role: "pro" });
+  await db.doc("appConfig/aiQuota").set({ standardTokens: 10000, promocionalTokens: 80000, proTokens: 200000 });
+  await db.doc("aiUsageMonthly/" + usage).set({ totalTokens: 200000 });
+  for (const type of ["image/jpeg", "audio/ogg"]) assert.match((await send("", type)).text, /límite mensual de IA/);
+  await db.doc("aiQuotaAdjust/" + usage).set({ bonusTokens: 100000 });
+  assert.match((await send("Comida callejera, con plin", "image/jpeg")).text, /Subcategoría · Comida callejera/);
+  await send("cancelar");
+  console.log("OK · fecha visible y guardada, fecha dudosa, fotos, voz, tarjetas, botones, registro único, " +
+    "plan y cuota.");
   await db.terminate();
 }
 
