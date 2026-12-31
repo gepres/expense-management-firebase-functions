@@ -30,6 +30,7 @@ import { metaChallenge, metaQueueItems, validMetaSignature } from "./utils/meta-
 import { TwilioService } from "./services/twilio.service";
 import { ExpenseService } from "./services/expense.service";
 import { UserService } from "./services/user.service";
+import { hasPlan, planEnded } from "./services/plan";
 import { checkQuota } from "./services/quota.service";
 import {
   AccountService,
@@ -233,6 +234,14 @@ async function handleQueueDoc(
     }
 
     logger.info("User found");
+
+    // Se comprueba en cada mensaje. El plan puede terminar después de vincular el número.
+    if (!hasPlan(user)) {
+      logger.info("Plan inactive");
+      await reply(planEnded());
+      await snap.ref.update({ status: "completed", error: "plan inactive" });
+      return;
+    }
 
     const hasMedia = MessageParser.hasMedia(data.webhookBody);
     if (!hasMedia) {

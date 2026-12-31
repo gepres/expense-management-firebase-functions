@@ -43,6 +43,7 @@ async function main(): Promise<void> {
     name: "Test User",
     email: "test@example.com",
     whatsappPhone: TEST_PHONE,
+    role: "pro",
     whatsappLinkedAt: now.toDate().toISOString(),
   });
 

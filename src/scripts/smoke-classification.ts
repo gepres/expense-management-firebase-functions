@@ -154,7 +154,23 @@ async function run() {
   assert.match(changed.text, /Cambió tu catálogo/);
   await send("cancelar");
   assert.equal((await expenses()).size, 1);
-  console.log("OK · fecha visible y guardada, fecha dudosa, fotos, voz, tarjetas, botones y registro único.");
+  // La promoción vence con un gasto por confirmar. No se guarda ni se leen fotos hasta renovarla.
+  stamp = "2026-12-17 22:19";
+  await user.collection("categories").doc("alimentacion").set(food);
+  const promo = (ms: number) =>
+    user.set({ role: "promocional", promoExpiresAt: Timestamp.fromMillis(Date.now() + ms) });
+  await promo(60000);
+  const pending = await send("Comida callejera, con plin", "image/jpeg");
+  await promo(-1000);
+  const blocked = [[pending.button("Confirmar")], ["8 taxi"], ["ayuda"], ["", "image/jpeg"], ["", "audio/ogg"]];
+  for (const [text, type] of blocked) {
+    assert.match((await send(text, type)).text, /ya no está activo/);
+  }
+  assert.equal((await expenses()).size, 1);
+  await promo(60000);
+  assert.match((await send(pending.button("Confirmar"))).text, /Gasto guardado/);
+  assert.equal((await expenses()).size, 2);
+  console.log("OK · fecha visible y guardada, fecha dudosa, fotos, voz, tarjetas, botones, registro único y plan.");
   await db.terminate();
 }
 

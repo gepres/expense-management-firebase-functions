@@ -187,6 +187,7 @@ Append-only por usuario. Cada decisión de clasificación se registra; el comand
 
 - Lookup en `users` por `whatsappPhone` (normalizado a `+51XXXXXXXXX`).
 - Si no existe, la función responde con un mensaje pidiendo vincular el número desde la app y termina con `status: "completed"` (sin retry).
+- **Plan inactivo:** en cada mensaje se comprueba el plan con la misma regla que usa la API al vincular: `admin`, `pro` o `promocional` con `promoExpiresAt` vigente. Si no se cumple, el bot avisa y termina con `status: "completed"` y `error: "plan inactive"`, sin registrar nada ni usar IA. El número sigue vinculado y vuelve a funcionar al renovar.
 - **Usuario sin cuenta canónica:** `resolveActiveAccount` lanza `NoCanonicalAccountError` (el bot no crea cuentas, dueño: web app). `processWhatsAppQueue` lo captura y envía un mensaje guiado ("crea tu cuenta en la app, sección Cuentas" + `WEBAPP_URL` si está seteada) cerrando con `status: "completed"` — **no** reintenta 3× ni cae al genérico de fallo.
 - El `phoneNumber` que llega del webhook **no** se guarda en el expense — se guarda `userId`.
 

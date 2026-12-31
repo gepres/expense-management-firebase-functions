@@ -25,6 +25,8 @@ const UID_OK = "smoke-user-ok";
 const UID_NOACC = "smoke-user-noacc";
 const PHONE_OK = "+51900000001";
 const PHONE_NOACC = "+51900000002";
+const UID_EXPIRED = "smoke-user-expired";
+const PHONE_EXPIRED = "+51900000003";
 const POLL_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
 
@@ -60,6 +62,7 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
   await Promise.all([
     deleteWhere(db, "whatsapp_queue", "phoneNumber", PHONE_OK),
     deleteWhere(db, "whatsapp_queue", "phoneNumber", PHONE_NOACC),
+    deleteWhere(db, "whatsapp_queue", "phoneNumber", PHONE_EXPIRED),
     deleteWhere(db, "expenses", "userId", UID_OK),
     deleteWhere(db, "accounts", "userId", UID_OK),
   ]);
@@ -76,6 +79,7 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
   await db.collection("users").doc(UID_OK).set({
     name: "Smoke OK",
     whatsappPhone: PHONE_OK,
+    role: "pro",
     whatsappLinkedAt: now.toDate().toISOString(),
   });
   await db.collection("accounts").doc(`${UID_OK}-acc`).set({
@@ -146,6 +150,16 @@ async function seed(db: FirebaseFirestore.Firestore): Promise<void> {
   await db.collection("users").doc(UID_NOACC).set({
     name: "Smoke NoAcc",
     whatsappPhone: PHONE_NOACC,
+    role: "pro",
+    whatsappLinkedAt: now.toDate().toISOString(),
+  });
+
+  // Promoción vencida después de vincular → el bot ya no registra.
+  await db.collection("users").doc(UID_EXPIRED).set({
+    name: "Smoke Expired",
+    whatsappPhone: PHONE_EXPIRED,
+    role: "promocional",
+    promoExpiresAt: Timestamp.fromMillis(now.toMillis() - 60_000),
     whatsappLinkedAt: now.toDate().toISOString(),
   });
 }
@@ -187,6 +201,13 @@ async function main(): Promise<void> {
       text: "20 pan",
       expectStatus: "completed",
       errorIncludes: "no canonical account",
+    },
+    {
+      label: "promoción vencida",
+      phone: PHONE_EXPIRED,
+      text: "20 pan",
+      expectStatus: "completed",
+      errorIncludes: "plan inactive",
     },
   ];
 
