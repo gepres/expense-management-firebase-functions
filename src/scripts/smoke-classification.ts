@@ -108,9 +108,14 @@ async function run() {
   assert.equal(result.docs[0].data().subcategoria, "bus");
   assert.equal(result.docs[0].data().matchedLevel, "user_correction");
   assert.equal(result.docs[0].data().fecha.toMillis(), Date.parse(isoDay + "T21:20:00-05:00"));
-  stamp = "21:20:00";
+  stamp = "31 feb | 9:20 pm";
   const unclear = await send("Comida callejera", "image/jpeg");
   assert.match(unclear.text, /Reenvía la foto con la fecha/);
+  assert.equal((await expenses()).size, 1);
+  stamp = "";
+  const undated = await send("Comida callejera", "image/jpeg");
+  assert.match(undated.text, /No vi la fecha en la foto/);
+  await send(undated.button("Cancelar"));
   assert.equal((await expenses()).size, 1);
   stamp = "2026-12-17 22:19";
   const second = await send("Transporte, colectivo, pague con plin", "image/jpeg");

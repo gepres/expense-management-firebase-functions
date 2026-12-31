@@ -80,20 +80,39 @@ export function readInput(text: string, now = new Date()) {
 
 // Las abreviaturas solo se interpretan en el campo de fecha de la foto, nunca en importes o conceptos.
 const weekdays = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
+// Algunos vouchers imprimen la fecha en inglés. «Mar» se lee antes en español.
+const englishDays = "sunday monday tuesday wednesday thursday friday saturday".split(" ");
+const englishMonths = ("january february march april may june july august september " +
+  "october november december").split(" ");
+
+function nameIndex(value: string, ...lists: string[][]) {
+  for (const list of lists) {
+    const index = list.findIndex((name) => name === value || name.slice(0, 3) === value);
+    if (index >= 0) return index;
+  }
+  return -1;
+}
 
 function receiptCalendar(value: string, now: Date): Date | null {
-  const parts = value.replace(/\b(?:el|de|del)\b/g, " ").trim().split(/[\s/-]+/);
-  // «Mar 22 Dic» empieza con martes. En «22 Mar» el mes es marzo.
-  const weekday = weekdays.findIndex((w) => w === parts[0] || w.slice(0, 3) === parts[0]);
-  if (weekday >= 0) parts.shift();
+  const parts = value.replace(/\b(?:el|de|del)\b/g, " ")
+    // «22DIC26» llega sin espacios en algunos vouchers.
+    .replace(/\b(\d{1,2})([a-z]{3,10})(\d{4}|\d{2})?\b/, "$1 $2 $3")
+    .split(/[\s/-]+/).filter(Boolean);
   if (parts.length === 1 && relative.test(parts[0])) return readWhen(parts[0], now).date;
+  // «Hoy, 28 dic» se refiere al día de la captura. La fecha impresa es la que cuenta.
+  if (parts.length > 1 && relative.test(parts[0])) parts.shift();
+  // «Mar 22 Dic» empieza con martes. En «22 Mar» y «Mar 22 2026» el mes es marzo.
+  const monthFirst = parts.length === 3 && /^\d{1,2}$/.test(parts[1]) && /^\d{4}$/.test(parts[2]);
+  const weekday = monthFirst ? -1 : nameIndex(parts[0] ?? "", weekdays, englishDays);
+  if (weekday >= 0) parts.shift();
   if (parts.length !== 2 && parts.length !== 3) return null;
   if (/^\d{4}$/.test(parts[0])) parts.reverse();
+  if (/^[a-z]+$/.test(parts[0])) parts.splice(0, 2, parts[1], parts[0]);
   const [d, month, year] = parts;
   if (!/^\d{1,2}$/.test(d) || (year && !/^(?:\d{2}|\d{4})$/.test(year))) return null;
   const name = month.replace(/^set(iembre)?$/, "sep").replace(/^sept$/, "sep");
   const m = /^\d{1,2}$/.test(month) ? Number(month) :
-    months.findIndex((v) => v === name || v.slice(0, 3) === name) + 1;
+    nameIndex(name, months, englishMonths) + 1;
   if (!m || m > 12) return null;
 
   // La misma regla de año que en «el 22 de diciembre», anclada al mensaje y no al momento del reintento.
@@ -103,19 +122,27 @@ function receiptCalendar(value: string, now: Date): Date | null {
   return date;
 }
 
+export const missingDateNotice = "No vi la fecha en la foto. Usé la del envío. " +
+  "Si no es correcta, cancela y reenvía la foto con la fecha.";
+
 function receiptTimestamp(raw: string, caption: string, written: Date | null, now: Date) {
-  const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,]/g, " ")
+  const text = normalize(raw).replace(/(\d)t(?=\d)/, "$1 ").replace(/[|¦·,–—]/g, " ")
+    .replace(/\b(?:fecha|hora)\b\s*:?/g, " ")
+    .replace(/(\d:\d{2})\s*(?:hrs?|h|horas)\b/, "$1")
     // El OCR puede transcribir la barra entre el mes y la hora como «1», «I» o «l».
     .replace(/([a-z])\.?\s+[1il]\s+(?=\d{1,2}:)/, "$1 ")
     .replace(/(\d)\.(?=\d)/g, "$1/")
     .replace(/(\d{1,2}:\d{2}):[0-5]\d\b/, "$1").replace(/\./g, "").trim();
   const time = text.match(clock)?.[0];
-  const imageDay = receiptCalendar(text.replace(clock, " ").trim(), now);
+  const printed = text.replace(clock, " ").trim();
+  const imageDay = receiptCalendar(printed, now);
   const imageTime = time ? readWhen(time, now).date : null;
   const writtenDay = written && (numericDate.test(caption) || namedDate.test(caption) || relative.test(caption)) ?
     written : null;
   const writtenTime = written && clock.test(caption) ? written : null;
-  const day = writtenDay ?? imageDay;
+  // Solo si no hay ninguna fecha se propone el día del envío, con aviso. Una fecha dudosa se rechaza.
+  const missing = !writtenDay && !/[a-z0-9]/.test(printed);
+  const day = writtenDay ?? imageDay ?? (missing ? now : null);
   if (!day || (time && !imageTime && !writtenTime)) return null;
 
   // Una fecha escrita sin hora respeta el reloj visible y viceversa.
@@ -123,7 +150,10 @@ function receiptTimestamp(raw: string, caption: string, written: Date | null, no
   const result = localDay(day);
   const hm = localDay(writtenTime ?? imageTime ?? now);
   result.setUTCHours(hm.getUTCHours(), hm.getUTCMinutes(), 0, 0);
+  // La hora visible aún no llega hoy, así que la operación fue otro día.
+  if (missing && result > localDay(now)) return null;
   return {
+    missing,
     iso: new Date(result.getTime() + limaOffset).toISOString(),
     differentDay: writtenDay && imageDay &&
       localDay(writtenDay).toISOString().slice(0, 10) !== localDay(imageDay).toISOString().slice(0, 10),
@@ -145,6 +175,7 @@ export function mergeReceipt(caption: string, receipt: {
   if (payment && receipt.metodoPago && payment !== normalize(receipt.metodoPago)) {
     conflicts.push("La imagen sugiere " + receipt.metodoPago + ".");
   }
+  if (receiptTime?.missing) conflicts.push(missingDateNotice);
   if (receiptTime?.differentDay) conflicts.push("La fecha escrita difiere de la imagen.");
   // readInput ya retiró el verbo y el importe. Una forma de pago sola no sustituye al concepto.
   const paymentPhrase = new RegExp(
@@ -159,7 +190,7 @@ export function mergeReceipt(caption: string, receipt: {
     invalid: input.invalid || !receiptTime, invalidDate: !receiptTime, description, comment,
     classificationText: comment || [description, receipt.comercio].filter(Boolean).join(" "),
     amount: input.amount || receipt.monto, payment: payment || receipt.metodoPago || undefined,
-    date: receiptTime?.iso, conflict: conflicts.join(" "),
+    date: receiptTime?.iso, missingDate: !!receiptTime?.missing, conflict: conflicts.join(" "),
     currency: /usd|d[oó]lar|\$/i.test(caption) ? "USD" :
       /\b(?:soles?|pen)\b|s\//i.test(caption) ? "PEN" : receipt.moneda || undefined,
   };
