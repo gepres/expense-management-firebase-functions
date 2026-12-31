@@ -108,14 +108,46 @@ test("la selección rechaza botones caducados o mal formados y permite listas la
   for (const opt of confirmChoices(key, true)) assert.equal(choiceCommand(opt.id), opt.id);
   assert.equal(choiceCommand("gd_pick_4_" + key), null);
   assert.equal(choiceCommand("gd_class_old"), null);
-  const menu = startMenu(Array.from({ length: 11 }, (_, i) => ({ id: String(i), nombre: "Rubro" })));
-  assert.equal(pickOption(menu, "Rubro"), undefined);
-  assert.equal(pickOption(menu, "9"), undefined);
-  assert.equal(showMenu(menu, key).choices.length, 0);
-  const next = turnPage(menu, "más")!;
-  assert.equal(pickOption(next, "9"), next.options[8]);
-  assert.equal(turnPage(next, "anterior")?.start, 0);
+  const same = startMenu(Array.from({ length: 11 }, (_, i) => ({ id: String(i), nombre: "Rubro" })));
+  assert.equal(pickOption(same, "Rubro"), undefined);
+  assert.equal(pickOption(same, "11"), same.options[10]);
+  assert.equal(pickOption(same, "12"), undefined);
+  assert.equal(showMenu(same, key).choices.length, 0);
   const subs = startMenu([food], { id: "a", nombre: "Alimentos" });
   assert.equal(pickOption(subs, "sin subcategoria")?.id, "");
   for (const opt of showMenu(subs, key).choices) assert.equal(choiceCommand(opt.id), opt.id);
+});
+
+test("cambiar la categoría muestra todas las subcategorías en un solo mensaje", () => {
+  const key = "a".repeat(24);
+  const names = ["Agua", "Cable", "Gas", "Internet", "Luz", "Mantenimiento", "Streaming", "Teléfono"];
+  const subs = startMenu(names.map((nombre) => ({ id: nombre, nombre })), { id: "servicios", nombre: "Servicios" });
+  const { message } = showMenu(subs, key);
+  names.forEach((name, i) => assert.ok(message.includes((i + 1) + ". " + name)));
+  assert.ok(message.includes("9. Sin subcategoría"));
+  assert.ok(!message.includes("*más*"));
+  assert.equal(pickOption(subs, "9")?.id, "");
+});
+
+test("un catálogo muy grande se reparte en páginas que avisan cuántas opciones faltan", () => {
+  const key = "a".repeat(24);
+  const long = Array.from({ length: 95 }, (_, i) => (
+    { id: "s" + i, nombre: String(i).padStart(3, "0") + "x".repeat(90) }));
+  const first = startMenu(long, { id: "a", nombre: "y".repeat(300) });
+  const seen: string[] = [];
+  let menu: typeof first | null = first;
+  while (menu) {
+    const { message } = showMenu(menu, key);
+    assert.ok(message.length <= 4096, "WhatsApp partiría la página");
+    seen.push(...(message.match(/^\d+\. /gm) ?? []));
+    menu = turnPage(menu, "más");
+  }
+  assert.deepEqual(seen, first.options.map((_, i) => (i + 1) + ". "));
+  assert.match(showMenu(first, key).message, /Opciones que faltan: 56\. Escribe \*más\*/);
+  assert.equal(pickOption(first, "41"), undefined);
+  const next = turnPage(first, "más")!;
+  assert.equal(pickOption(next, "41"), next.options[40]);
+  assert.equal(turnPage(next, "anterior")?.start, 0);
+  // Borrador abierto antes del cambio, con páginas de ocho.
+  assert.equal(turnPage({ ...first, start: 8 }, "anterior")?.start, 0);
 });

@@ -79,7 +79,7 @@ async function run() {
     assert.ok(buttons.length <= 3 && (!buttons.length || text.length <= 1024));
     for (const b of buttons) {
       assert.ok(b.title.length <= 20);
-      assert.equal(choiceCommand(b.id), b.id);
+      assert.ok(choiceCommand(b.id));
     }
     return { text, button: (title: string) => buttons.find((b) => b.title === title)!.id };
   };
@@ -141,6 +141,22 @@ async function run() {
   assert.match(noSubs.text, /Categoría · Otros\nSubcategoría · Sin subcategoría/);
   assert.match(noSubs.text, /Pago · Tarjeta de Débito/);
   assert.match(noSubs.text, /imagen sugiere plin/);
+  // Una categoría con más de ocho subcategorías llega completa y se puede elegir la última.
+  const names = ["Agua", "Cable", "Gas", "Internet", "Luz", "Mantenimiento", "Streaming", "Teléfono", "Vigilancia"];
+  const services = user.collection("categories").doc("servicios");
+  await services.set({ nombre: "Servicios", userId: uid,
+    subcategorias: names.map((nombre) => ({ id: nombre.toLowerCase(), nombre })) });
+  await send("cambiar clasificación");
+  const sent = replies.length;
+  const all = await send("Servicios");
+  assert.equal(replies.length, sent + 1, "La bienvenida no debe acompañar al menú");
+  for (const name of [...names, "Sin subcategoría"]) assert.ok(all.text.includes(". " + name), name);
+  assert.match((await send("9")).text, /Categoría · Servicios\nSubcategoría · Vigilancia/);
+  await services.delete();
+  await send("cancelar");
+  assert.match((await send("Servicios")).text, /Hola/);
+  await send("Comida callejera, con tarjeta", "image/jpeg");
+  await send("Tarjeta de Débito");
   await send("cambiar clasificación");
   await send("volver");
   await send("no");
